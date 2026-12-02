@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Added
+- Add `import.behaviors.fail-on-organization-error` (default `false`). When enabled, the run exits non-zero if an organization cannot be created, updated or deleted, or if one of its members or identity providers cannot be linked or unlinked [#1802](https://github.com/adorsys/keycloak-config-cli/issues/1802)
+
+### Fixed
+- Read all organization members page by page; Keycloak returns only the first 10 members without paging, which left stale members in place with `import.managed.organization=full` and caused duplicate `addMember` calls with `no-delete` [#1802](https://github.com/adorsys/keycloak-config-cli/issues/1802)
+- Check the HTTP status of organization member, identity provider, update and delete calls, so Keycloak errors are reported instead of only logged at debug level; one failing organization no longer stops the import of the following organizations [#1802](https://github.com/adorsys/keycloak-config-cli/issues/1802)
+
 ## [6.6.0] - 2026-11-24
 
 ### Changed

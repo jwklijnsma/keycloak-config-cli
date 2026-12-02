@@ -186,6 +186,29 @@ class ImportOrganizationsIT extends AbstractImportIT {
         assertThat(unrouted.getAutoRedirect(), is(false));
     }
 
+    /**
+     * Keycloak returns only 10 members when the members endpoint is called without paging (#1802). Removing
+     * members that are past the first page needs the full member list.
+     */
+    @Test
+    @Order(30)
+    void shouldManageMoreThanTenOrganizationMembers() throws IOException {
+        String realm = "org-many-members-test";
+
+        doImport("14_create_organization_with_many_members.json");
+
+        String organizationId = organizationRepository.getByAlias(realm, "many-members").getId();
+        assertThat(organizationRepository.getMembers(realm, organizationId), hasSize(15));
+
+        doImport("15_remove_members_beyond_first_page.json");
+
+        List<String> usernames = organizationRepository.getMembers(realm, organizationId).stream()
+                .map(MemberRepresentation::getUsername)
+                .toList();
+        assertThat(usernames, hasSize(12));
+        assertThat(usernames, not(hasItems("member13", "member14", "member15")));
+    }
+
     private static RoutedOrganizationDomainRepresentation domain(OrganizationRepresentation organization, String name) {
         OrganizationDomainRepresentation domain = organization.getDomain(name);
         assertThat("domain " + name, domain, instanceOf(RoutedOrganizationDomainRepresentation.class));

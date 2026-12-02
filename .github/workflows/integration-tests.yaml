@@ -1,5 +1,5 @@
 # Scratch workflow for adorsys/keycloak-config-cli#1799 and #1802 - not part of the PRs.
-name: Verify 1799 1802
+name: Integration tests
 on:
   push:
     branches: [ci/verify-1799-1802]

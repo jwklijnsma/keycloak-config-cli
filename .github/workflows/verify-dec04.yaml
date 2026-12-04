@@ -1,0 +1,49 @@
+# Scratch workflow for adorsys/keycloak-config-cli#1797 #1799 #1800 #1802 #1803 - not part of the PRs.
+name: Verify 1797 1799 1800 1802 1803
+on:
+  push:
+    branches: [ci/verify-1797-1799-1800-1802-1803]
+  workflow_dispatch:
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - keycloak: 26.8.1
+            client: 26.0.13
+          - keycloak: 26.5.5
+            client: 26.0.8
+          - keycloak: 26.0.5
+            client: 26.0.2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - name: Fetch Maven wrapper distribution (retry on 429)
+        run: for i in 1 2 3 4 5; do ./mvnw -B -ntp -v >/dev/null && break; sleep $((i*20)); done
+      - name: Compatibility profile
+        run: |
+          if [[ "${{ matrix.keycloak }}" < "26.4.0" ]]; then echo "PROFILE=-Ppre-keycloak26-4" >> $GITHUB_ENV;
+          elif [[ "${{ matrix.keycloak }}" < "26.7.0" ]]; then echo "PROFILE=-Ppre-keycloak26-7" >> $GITHUB_ENV; fi
+      - name: Unit tests + affected ITs
+        run: |
+          set -o pipefail
+          ./mvnw -B -ntp -Dkeycloak.version=${{ matrix.keycloak }} -Dkeycloak.client.version=${{ matrix.client }} $PROFILE verify \
+            -Dtest='*Test' \
+            -Dit.test='KeycloakImportProviderIT,ImportOrganizationsIT,ImportRolesIT,ImportUsersIT,ImportIdentityProvidersIT,ImportAuthenticationFlowsIT,CookieMockIT' \
+            -Dsurefire.failIfNoSpecifiedTests=false -Dfailsafe.failIfNoSpecifiedTests=false \
+            -Dmaven.wagon.http.retryHandler.count=5 2>&1 | tee tests.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs-${{ matrix.keycloak }}
+          path: |
+            tests.log
+            target/surefire-reports/*.txt
+            target/failsafe-reports/*.txt

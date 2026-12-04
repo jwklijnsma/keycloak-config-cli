@@ -39,6 +39,9 @@ jobs:
             -Dit.test='KeycloakImportProviderIT,ImportOrganizationsIT,ImportRolesIT,ImportUsersIT,ImportIdentityProvidersIT,ImportAuthenticationFlowsIT,CookieMockIT' \
             -Dsurefire.failIfNoSpecifiedTests=false -Dfailsafe.failIfNoSpecifiedTests=false \
             -Dmaven.wagon.http.retryHandler.count=5 2>&1 | tee tests.log
+      - name: Show PMD violations
+        if: always()
+        run: if [ -f target/pmd.xml ]; then grep -B2 -A6 "<violation" target/pmd.xml || true; fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

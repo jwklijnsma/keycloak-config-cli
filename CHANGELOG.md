@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Added
+- Import per-organization identity-provider link settings (`autoMembership` and `membershipType`) on Keycloak 26.8+, preserving alias-only imports and independently reconciling a shared identity provider for each organization [#1729](https://github.com/adorsys/keycloak-config-cli/issues/1729)
+- Add `import.behaviors.fail-on-organization-error` (default `false`). When enabled, the run exits non-zero if an organization cannot be created, updated or deleted, or if one of its members or identity providers cannot be linked or unlinked [#1802](https://github.com/adorsys/keycloak-config-cli/issues/1802)
+
+### Fixed
+- Fix `NullPointerException` in SnakeYAML when a substitution in a YAML file returns a list or object (for example `"$(env:URIS)"` with a JSON array), and the `expected '<document start>'` parse error when a substituted value starts with `[` but is plain text (for example `[Test] Portal`). Regression in 6.6.0 [#1796](https://github.com/adorsys/keycloak-config-cli/issues/1796)
+- Removing keys from map properties, such as group `attributes`, works again. Since 6.6.0, updates merged every nested map with the existing value, so keys removed from the import were kept. Identity provider `config` keeps its key-by-key merge, so partial identity provider updates still preserve the existing config [#1771](https://github.com/adorsys/keycloak-config-cli/pull/1771). Regression in 6.6.0
+- Skip the update of the system client `realm-management` (and its protocol mappers and client scopes) with a warning when Keycloak refuses it with 403, instead of failing the whole import. Keycloak 26.7.0+ (and 26.6.6+) no longer allows any change to this client ([keycloak/keycloak#49427](https://github.com/keycloak/keycloak/issues/49427)); its authorization settings are still imported.
+- With `import.managed.group=full` and remote state enabled (the default), groups that keycloak-config-cli did not create are no longer deleted while the remote state does not track any group yet, for example on the first import of a realm with manually created groups, or the first import after upgrading from a version before 6.5.0 [#1682](https://github.com/adorsys/keycloak-config-cli/issues/1682)
+- Group import no longer lists every group of the realm for each group it looks up. Top-level groups are found with Keycloak's exact name search, and the full group list is only loaded with `import.managed.group=full`, so the cost of a group import depends on the import instead of the number of groups in the realm [#1681](https://github.com/adorsys/keycloak-config-cli/issues/1681)
+- YAML workflows with an unquoted `on:` key can be imported. YAML 1.1 reads that key as the boolean `true`, so the import failed with `Unrecognized field "true"`; quoting it as `"on":` was required until now [#1667](https://github.com/adorsys/keycloak-config-cli/issues/1667)
+- Signed JWT client assertions (`keycloak.client-assertion-file`) with `keycloak.grant-type=client_credentials` now work in the images for Keycloak 21 to 26.0. These images use a Keycloak admin client before 26.0.4, which requires a client secret for `client_credentials`, so keycloak-config-cli failed at startup with `clientSecret required with grant_type=client_credentials`.
+- Read all organization members page by page; Keycloak returns only the first 10 members without paging, which left stale members in place with `import.managed.organization=full` and caused duplicate `addMember` calls with `no-delete` [#1802](https://github.com/adorsys/keycloak-config-cli/issues/1802)
+- Check the HTTP status of organization member, identity provider, update and delete calls, so Keycloak errors are reported instead of only logged at debug level; one failing organization no longer stops the import of the following organizations [#1802](https://github.com/adorsys/keycloak-config-cli/issues/1802)
+
 ## [6.6.0] - 2026-11-24
 
 ### Changed

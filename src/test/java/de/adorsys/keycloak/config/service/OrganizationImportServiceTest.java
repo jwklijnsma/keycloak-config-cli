@@ -20,9 +20,12 @@
 
 package de.adorsys.keycloak.config.service;
 
+import de.adorsys.keycloak.config.exception.ImportProcessingException;
 import de.adorsys.keycloak.config.model.RealmImport;
+import de.adorsys.keycloak.config.model.OrganizationIdentityProviderLinkRepresentation;
 import de.adorsys.keycloak.config.model.RoutedOrganizationDomainRepresentation;
 import de.adorsys.keycloak.config.properties.ImportConfigProperties;
+import de.adorsys.keycloak.config.provider.KeycloakProvider;
 import de.adorsys.keycloak.config.repository.OrganizationRepository;
 import de.adorsys.keycloak.config.repository.UserRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -48,6 +51,9 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -61,6 +67,8 @@ class OrganizationImportServiceTest {
     private UserRepository userRepository;
     private ImportConfigProperties importConfigProperties;
     private ImportConfigProperties.ImportManagedProperties managedProperties;
+    private KeycloakProvider keycloakProvider;
+    private ImportConfigProperties.ImportBehaviorsProperties behaviorsProperties;
 
     private OrganizationImportService service;
 
@@ -70,11 +78,17 @@ class OrganizationImportServiceTest {
         userRepository = mock(UserRepository.class);
         importConfigProperties = mock(ImportConfigProperties.class);
         managedProperties = mock(ImportConfigProperties.ImportManagedProperties.class);
+        keycloakProvider = mock(KeycloakProvider.class);
 
         when(importConfigProperties.getManaged()).thenReturn(managedProperties);
         when(managedProperties.getOrganization()).thenReturn(ImportManagedPropertiesValues.NO_DELETE);
+        when(keycloakProvider.getKeycloakVersion()).thenReturn("26.8.1");
+        behaviorsProperties = mock(ImportConfigProperties.ImportBehaviorsProperties.class);
+        when(importConfigProperties.getBehaviors()).thenReturn(behaviorsProperties);
+        when(behaviorsProperties.isFailOnOrganizationError()).thenReturn(false);
 
-        service = new OrganizationImportService(organizationRepository, userRepository, importConfigProperties);
+        service = new OrganizationImportService(
+                organizationRepository, userRepository, importConfigProperties, keycloakProvider);
     }
 
     @Test
@@ -273,6 +287,143 @@ class OrganizationImportServiceTest {
 
         verify(organizationRepository, times(1)).removeIdentityProvider(eq("test"), eq("org-a-id"), eq("idp-remove"));
         verify(organizationRepository, never()).removeIdentityProvider(eq("test"), eq("org-a-id"), eq("idp-keep"));
+    }
+
+    @Test
+    void doImport_shouldUpdateDeclaredIdentityProviderLinkSettings() {
+        RealmImport realmImport = realmWithIdentityProviderLink("org-a", "corp", false, "MANAGED");
+        mockExistingOrganization(organization("org-a-id", "org-a"));
+        when(organizationRepository.getIdentityProviders("test", "org-a-id"))
+                .thenReturn(List.of(identityProvider("corp")));
+        when(organizationRepository.getIdentityProviderLink("test", "org-a-id", "corp"))
+                .thenReturn(identityProviderLink("org-a-id", true, "UNMANAGED"));
+
+        service.doImport(realmImport);
+
+        ArgumentCaptor<OrganizationIdentityProviderLinkRepresentation> updated =
+                ArgumentCaptor.forClass(OrganizationIdentityProviderLinkRepresentation.class);
+        verify(organizationRepository).updateIdentityProviderLink(
+                eq("test"), eq("org-a-id"), eq("corp"), updated.capture());
+        assertEquals("org-a-id", updated.getValue().getOrganizationId());
+        assertEquals(Boolean.FALSE, updated.getValue().getAutoMembership());
+        assertEquals("MANAGED", updated.getValue().getMembershipType());
+    }
+
+    @Test
+    void doImport_shouldNotUpdateIdentityProviderLinkWhenSettingsAreUnchanged() {
+        RealmImport realmImport = realmWithIdentityProviderLink("org-a", "corp", false, "MANAGED");
+        mockExistingOrganization(organization("org-a-id", "org-a"));
+        when(organizationRepository.getIdentityProviders("test", "org-a-id"))
+                .thenReturn(List.of(identityProvider("corp")));
+        when(organizationRepository.getIdentityProviderLink("test", "org-a-id", "corp"))
+                .thenReturn(identityProviderLink("org-a-id", false, "MANAGED"));
+
+        service.doImport(realmImport);
+
+        verify(organizationRepository, never()).updateIdentityProviderLink(anyString(), anyString(), anyString(), any());
+    }
+
+    @Test
+    void doImport_shouldKeepAliasOnlyIdentityProviderImportsBackwardCompatible() {
+        RealmImport realmImport = new RealmImport();
+        realmImport.setRealm("test");
+        realmImport.setOrganizationsRaw(List.of(Map.of(
+                "alias", "org-a",
+                "identityProviders", List.of(Map.of("alias", "corp"))
+        )));
+        mockExistingOrganization(organization("org-a-id", "org-a"));
+        when(organizationRepository.getIdentityProviders("test", "org-a-id"))
+                .thenReturn(List.of(identityProvider("corp")));
+
+        service.doImport(realmImport);
+
+        verify(organizationRepository, never()).getIdentityProviderLink(anyString(), anyString(), anyString());
+        verify(organizationRepository, never()).updateIdentityProviderLink(anyString(), anyString(), anyString(), any());
+    }
+
+    @Test
+    void doImport_shouldLinkNewIdentityProviderBeforeUpdatingItsSettings() {
+        RealmImport realmImport = realmWithIdentityProviderLink("org-a", "corp", false, "MANAGED");
+        mockExistingOrganization(organization("org-a-id", "org-a"));
+        when(organizationRepository.getIdentityProviders("test", "org-a-id")).thenReturn(Collections.emptyList());
+        when(organizationRepository.getIdentityProviderLink("test", "org-a-id", "corp"))
+                .thenReturn(identityProviderLink("org-a-id", true, "UNMANAGED"));
+
+        service.doImport(realmImport);
+
+        InOrder order = inOrder(organizationRepository);
+        order.verify(organizationRepository).addIdentityProvider("test", "org-a-id", "corp");
+        order.verify(organizationRepository).getIdentityProviderLink("test", "org-a-id", "corp");
+        order.verify(organizationRepository)
+                .updateIdentityProviderLink(eq("test"), eq("org-a-id"), eq("corp"), any());
+    }
+
+    @Test
+    void doImport_shouldPreserveIdentityProviderLinkSettingsThatAreNotDeclared() {
+        RealmImport realmImport = new RealmImport();
+        realmImport.setRealm("test");
+        realmImport.setOrganizationsRaw(List.of(Map.of(
+                "alias", "org-a",
+                "identityProviders", List.of(Map.of("alias", "corp", "autoMembership", false))
+        )));
+        mockExistingOrganization(organization("org-a-id", "org-a"));
+        when(organizationRepository.getIdentityProviders("test", "org-a-id"))
+                .thenReturn(List.of(identityProvider("corp")));
+        when(organizationRepository.getIdentityProviderLink("test", "org-a-id", "corp"))
+                .thenReturn(identityProviderLink("org-a-id", true, "MANAGED"));
+
+        service.doImport(realmImport);
+
+        ArgumentCaptor<OrganizationIdentityProviderLinkRepresentation> updated =
+                ArgumentCaptor.forClass(OrganizationIdentityProviderLinkRepresentation.class);
+        verify(organizationRepository).updateIdentityProviderLink(
+                eq("test"), eq("org-a-id"), eq("corp"), updated.capture());
+        assertEquals(Boolean.FALSE, updated.getValue().getAutoMembership());
+        assertEquals("MANAGED", updated.getValue().getMembershipType());
+    }
+
+    @Test
+    void doImport_shouldApplyIndependentSettingsForSharedIdentityProvider() {
+        RealmImport realmImport = new RealmImport();
+        realmImport.setRealm("test");
+        realmImport.setOrganizationsRaw(List.of(
+                organizationWithIdentityProviderLink("org-a", "corp", false, "UNMANAGED"),
+                organizationWithIdentityProviderLink("org-b", "corp", true, "MANAGED")));
+
+        OrganizationRepresentation orgA = organization("org-a-id", "org-a");
+        OrganizationRepresentation orgB = organization("org-b-id", "org-b");
+        when(organizationRepository.search("test", "org-a")).thenReturn(Optional.of(orgA));
+        when(organizationRepository.search("test", "org-b")).thenReturn(Optional.of(orgB));
+        when(organizationRepository.getByAlias("test", "org-a")).thenReturn(orgA);
+        when(organizationRepository.getByAlias("test", "org-b")).thenReturn(orgB);
+        when(organizationRepository.getIdentityProviders(eq("test"), anyString()))
+                .thenReturn(List.of(identityProvider("corp")));
+        when(organizationRepository.getMembers(eq("test"), anyString())).thenReturn(Collections.emptyList());
+        when(organizationRepository.getIdentityProviderLink("test", "org-a-id", "corp"))
+                .thenReturn(identityProviderLink("org-a-id", true, "UNMANAGED"));
+        when(organizationRepository.getIdentityProviderLink("test", "org-b-id", "corp"))
+                .thenReturn(identityProviderLink("org-b-id", true, "UNMANAGED"));
+
+        service.doImport(realmImport);
+
+        verify(organizationRepository).updateIdentityProviderLink(
+                eq("test"), eq("org-a-id"), eq("corp"), any());
+        verify(organizationRepository).updateIdentityProviderLink(
+                eq("test"), eq("org-b-id"), eq("corp"), any());
+    }
+
+    @Test
+    void doImport_shouldSkipUnsupportedIdentityProviderLinkSettingsBeforeKeycloak268() {
+        when(keycloakProvider.getKeycloakVersion()).thenReturn("26.7.4");
+        RealmImport realmImport = realmWithIdentityProviderLink("org-a", "corp", false, "MANAGED");
+        mockExistingOrganization(organization("org-a-id", "org-a"));
+        when(organizationRepository.getIdentityProviders("test", "org-a-id"))
+                .thenReturn(List.of(identityProvider("corp")));
+
+        service.doImport(realmImport);
+
+        verify(organizationRepository, never()).getIdentityProviderLink(anyString(), anyString(), anyString());
+        verify(organizationRepository, never()).updateIdentityProviderLink(anyString(), anyString(), anyString(), any());
     }
 
     @Test
@@ -543,11 +694,133 @@ class OrganizationImportServiceTest {
         order.verify(organizationRepository).removeIdentityProvider("test", "org-a-id", "corp");
     }
 
+    @Test
+    void doImport_failOnError_shouldThrowWhenMemberUserIsMissing() {
+        when(behaviorsProperties.isFailOnOrganizationError()).thenReturn(true);
+        mockExistingOrganization(organization("org-a-id", "org-a"));
+        when(userRepository.search("test", "missing-user")).thenReturn(Optional.empty());
+
+        RealmImport realmImport = realmImport(
+                Map.of("alias", "org-a", "members", List.of(Map.of("username", "missing-user"))));
+
+        ImportProcessingException thrown = assertThrows(ImportProcessingException.class, () -> service.doImport(realmImport));
+        assertTrue(thrown.getMessage().contains("missing-user"), thrown.getMessage());
+    }
+
+    @Test
+    void doImport_failOnError_shouldThrowWhenIdentityProviderCannotBeLinked() {
+        when(behaviorsProperties.isFailOnOrganizationError()).thenReturn(true);
+        mockExistingOrganization(organization("org-a-id", "org-a"));
+        doThrow(new ImportProcessingException("HTTP 404"))
+                .when(organizationRepository).addIdentityProvider("test", "org-a-id", "missing-idp");
+
+        RealmImport realmImport = realmImport(
+                Map.of("alias", "org-a", "identityProviders", List.of(Map.of("alias", "missing-idp"))));
+
+        ImportProcessingException thrown = assertThrows(ImportProcessingException.class, () -> service.doImport(realmImport));
+        assertTrue(thrown.getMessage().contains("missing-idp"), thrown.getMessage());
+    }
+
+    @Test
+    void doImport_failOnError_shouldThrowForDuplicateAndMissingAliases() {
+        when(behaviorsProperties.isFailOnOrganizationError()).thenReturn(true);
+        mockExistingOrganization(organization("org-a-id", "org-a"));
+
+        RealmImport realmImport = realmImport(
+                Map.of("alias", "org-a"),
+                Map.of("alias", "org-a"),
+                Map.of("name", "no-alias"));
+
+        ImportProcessingException thrown = assertThrows(ImportProcessingException.class, () -> service.doImport(realmImport));
+        assertTrue(thrown.getMessage().contains("2 error(s)"), thrown.getMessage());
+        verify(organizationRepository, times(1)).getByAlias("test", "org-a");
+    }
+
+    @Test
+    void doImport_shouldContinueWithNextOrganizationWhenOneFails() {
+        when(organizationRepository.search("test", "org-broken")).thenReturn(Optional.empty());
+        doThrow(new ImportProcessingException("HTTP 409 domain already in use"))
+                .when(organizationRepository).create(eq("test"), any());
+        mockExistingOrganization(organization("org-b-id", "org-b"));
+
+        RealmImport realmImport = realmImport(Map.of("alias", "org-broken"), Map.of("alias", "org-b"));
+
+        service.doImport(realmImport);
+
+        verify(organizationRepository).getMembers("test", "org-b-id");
+    }
+
+    @Test
+    void doImport_withoutFailOnError_shouldNotThrow() {
+        mockExistingOrganization(organization("org-a-id", "org-a"));
+        when(userRepository.search("test", "missing-user")).thenReturn(Optional.empty());
+
+        RealmImport realmImport = realmImport(
+                Map.of("alias", "org-a", "members", List.of(Map.of("username", "missing-user"))));
+
+        service.doImport(realmImport);
+
+        verify(organizationRepository, never()).addMember(eq("test"), eq("org-a-id"), anyString());
+    }
+
+    @SafeVarargs
+    private static RealmImport realmImport(Map<String, Object>... organizations) {
+        RealmImport realmImport = new RealmImport();
+        realmImport.setRealm("test");
+        realmImport.setOrganizationsRaw(List.of(organizations));
+        return realmImport;
+    }
+
     private void mockExistingOrganization(OrganizationRepresentation existing) {
         when(organizationRepository.search("test", existing.getAlias())).thenReturn(Optional.of(existing));
         when(organizationRepository.getByAlias("test", existing.getAlias())).thenReturn(existing);
         when(organizationRepository.getIdentityProviders("test", existing.getId())).thenReturn(Collections.emptyList());
         when(organizationRepository.getMembers("test", existing.getId())).thenReturn(Collections.emptyList());
+    }
+
+    private static RealmImport realmWithIdentityProviderLink(
+            String organizationAlias,
+            String identityProviderAlias,
+            boolean autoMembership,
+            String membershipType
+    ) {
+        RealmImport realmImport = new RealmImport();
+        realmImport.setRealm("test");
+        realmImport.setOrganizationsRaw(List.of(organizationWithIdentityProviderLink(
+                organizationAlias, identityProviderAlias, autoMembership, membershipType)));
+        return realmImport;
+    }
+
+    private static Map<String, Object> organizationWithIdentityProviderLink(
+            String organizationAlias,
+            String identityProviderAlias,
+            boolean autoMembership,
+            String membershipType
+    ) {
+        return Map.of(
+                "alias", organizationAlias,
+                "identityProviders", List.of(Map.of(
+                        "alias", identityProviderAlias,
+                        "autoMembership", autoMembership,
+                        "membershipType", membershipType)));
+    }
+
+    private static IdentityProviderRepresentation identityProvider(String alias) {
+        IdentityProviderRepresentation identityProvider = new IdentityProviderRepresentation();
+        identityProvider.setAlias(alias);
+        return identityProvider;
+    }
+
+    private static OrganizationIdentityProviderLinkRepresentation identityProviderLink(
+            String organizationId,
+            boolean autoMembership,
+            String membershipType
+    ) {
+        OrganizationIdentityProviderLinkRepresentation link =
+                new OrganizationIdentityProviderLinkRepresentation(organizationId);
+        link.setAutoMembership(autoMembership);
+        link.setMembershipType(membershipType);
+        return link;
     }
 
     private static OrganizationRepresentation organization(String id, String alias, OrganizationDomainRepresentation... domains) {

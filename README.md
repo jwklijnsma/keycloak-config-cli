@@ -10,6 +10,7 @@
 - [Quick start](#quick-start)
 - [Help and community](#help-and-community)
 - [Config Files](#config-files)
+- [Organization invitations](#organization-invitations)
 - [Variable Substitution](#variable-substitution)
 - [Logging](#logging)
 - [Supported Features](#supported-features)
@@ -61,6 +62,23 @@ java -jar ./target/keycloak-config-cli.jar \
   --keycloak.password=admin123 \
   --import.files.locations=./contrib/example-config/moped.json
 ```
+
+## Organization invitations
+
+Organization invitations are an explicitly selected operation because creating or renewing one sends email.
+They never run during an ordinary realm import:
+
+```bash
+java -jar ./target/keycloak-config-cli.jar \
+  --run.operation=ORGANIZATION_INVITATIONS \
+  --organization-invitations.file=./organization-invitations.yaml \
+  --keycloak.url=http://localhost:8080 \
+  --keycloak.user=admin \
+  --keycloak.password=admin123
+```
+
+See [Organization invitations](docs/ORGANIZATION_INVITATIONS.md) for the input format, safe repeat behavior,
+version requirements, and side-effect boundaries.
 
 # Config files
 
@@ -484,6 +502,7 @@ For ordinary **Signed JWT**, the file source must provide a new assertion with a
 | --import.behaviors.skip-attributes-for-federated-user | `IMPORT_BEHAVIORS_SKIP_ATTRIBUTESFORFEDERATEDUSER` | Set attributes to null for federated users to avoid read only conflicts                                                                                                                                                                                                                                                                                                                                                            | `false`    |                               |
 | --import.behaviors.checksum-with-cache-key            | `IMPORT_BEHAVIORS_CHECKSUM_WITH_CACHE_KEY`         | Use cache key to store the checksum, if set to `false` a checksum for each import file is stored                                                                                                                                                                                                                                                                                                                                   | `true`     |                               |
 | --import.behaviors.checksum-changed                   | `IMPORT_BEHAVIORS_CHECKSUM_CHANGED`                | Defines the behavior if the checksum of an imported file has changed. Set to `fail` when import should be aborted, `continue` reimport and update the checksum.                                                                                                                                                                                                                                                                    | `continue` |                               |
+| --import.behaviors.fail-on-organization-error         | `IMPORT_BEHAVIORS_FAILONORGANIZATIONERROR`         | Exit with an error if an organization, or one of its members or identity provider links, cannot be imported. By default such errors are only logged as warnings. | `false`    |                               |
 | --import.users.merge-roles                            | `IMPORT_USERS_MERGEROLES`                          | Only add missing user realm roles; do not remove existing realm roles not present in the import config.                                                                                                                                                                                                                                                                                                                            | `false`    |                               |
 | --import.users.merge-groups                           | `IMPORT_USERS_MERGEGROUPS`                         | Only add missing user groups; do not remove existing groups not present in the import config.                                                                                                                                                                                                                                                                                                                                      | `false`    |                               |
 | --import.protected-roles.mode                         | `IMPORT_PROTECTEDROLES_MODE`                       | `add` protects the built-in roles (realm roles `admin`, `create-realm`; all `realm-management` client roles) additively together with any roles configured below. `replace` uses *only* the roles configured below - an empty configuration in `replace` mode is a full opt-out that protects nothing.                                                                                                                      | `add`      |                               |

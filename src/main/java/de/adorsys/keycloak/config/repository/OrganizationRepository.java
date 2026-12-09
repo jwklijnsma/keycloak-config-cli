@@ -21,12 +21,18 @@
 package de.adorsys.keycloak.config.repository;
 
 import de.adorsys.keycloak.config.condition.ConditionalOnKeycloakVersion26OrNewer;
+import de.adorsys.keycloak.config.exception.ImportProcessingException;
+import de.adorsys.keycloak.config.exception.KeycloakRepositoryException;
+import de.adorsys.keycloak.config.model.OrganizationIdentityProviderLinkRepresentation;
+import de.adorsys.keycloak.config.model.OrganizationIdentityProviderRepresentation;
 import de.adorsys.keycloak.config.model.RoutedOrganizationDomainRepresentation;
 import de.adorsys.keycloak.config.provider.KeycloakProvider;
 import de.adorsys.keycloak.config.resource.OrganizationDomainsResource;
+import de.adorsys.keycloak.config.resource.OrganizationIdentityProviderLinkResource;
 import org.keycloak.admin.client.CreatedResponseUtil;
 import org.keycloak.admin.client.resource.OrganizationIdentityProviderResource;
 import org.keycloak.admin.client.resource.OrganizationMemberResource;
+import org.keycloak.admin.client.resource.OrganizationMembersResource;
 import org.keycloak.admin.client.resource.OrganizationResource;
 import org.keycloak.admin.client.resource.OrganizationsResource;
 import org.keycloak.representations.idm.IdentityProviderRepresentation;
@@ -52,6 +58,8 @@ public class OrganizationRepository {
 
     private static final Logger logger = LoggerFactory.getLogger(OrganizationRepository.class);
 
+    private static final int PAGE_SIZE = 100;
+
     private final RealmRepository realmRepository;
     private final KeycloakProvider keycloakProvider;
 
@@ -61,7 +69,7 @@ public class OrganizationRepository {
     }
 
     public List<OrganizationRepresentation> getAll(String realmName) {
-        return findAll(realmName, 100);
+        return findAll(realmName, PAGE_SIZE);
     }
 
     public Optional<OrganizationRepresentation> search(String realmName, String alias) {
@@ -101,14 +109,16 @@ public class OrganizationRepository {
 
     public void update(String realmName, OrganizationRepresentation organization) {
         OrganizationResource resource = getResourceById(realmName, organization.getId());
-        try (Response ignored = resource.update(organization)) {
+        try (Response response = resource.update(organization)) {
+            checkSuccess(response, "update organization '%s'", organization.getAlias());
             logger.debug("Updated organization '{}'", organization.getAlias());
         }
     }
 
     public void delete(String realmName, OrganizationRepresentation organization) {
         OrganizationResource resource = getResourceById(realmName, organization.getId());
-        try (Response ignored = resource.delete()) {
+        try (Response response = resource.delete()) {
+            checkSuccess(response, "delete organization '%s'", organization.getAlias());
             logger.debug("Deleted organization '{}'", organization.getAlias());
         }
     }
@@ -122,7 +132,49 @@ public class OrganizationRepository {
     public void addIdentityProvider(String realmName, String organizationId, String idpAlias) {
         OrganizationResource resource = getResourceById(realmName, organizationId);
         try (Response response = resource.identityProviders().addIdentityProvider(idpAlias)) {
+            checkSuccess(response, "add identity provider '%s' to organization '%s'", idpAlias, organizationId);
             logger.debug("Added identity provider '{}' to organization '{}' (status={})", idpAlias, organizationId, response.getStatus());
+        }
+    }
+
+    public OrganizationIdentityProviderLinkRepresentation getIdentityProviderLink(
+            String realmName,
+            String organizationId,
+            String idpAlias
+    ) {
+        OrganizationIdentityProviderRepresentation identityProvider = keycloakProvider
+                .getCustomApiProxy(OrganizationIdentityProviderLinkResource.class)
+                .getIdentityProvider(realmName, organizationId, idpAlias);
+        if (identityProvider.getOrganizationLinks() == null) return null;
+
+        return identityProvider.getOrganizationLinks().stream()
+                .filter(link -> Objects.equals(organizationId, link.getOrganizationId()))
+                .findFirst()
+                .orElse(null);
+    }
+
+    public void updateIdentityProviderLink(
+            String realmName,
+            String organizationId,
+            String idpAlias,
+            OrganizationIdentityProviderLinkRepresentation link
+    ) {
+        OrganizationIdentityProviderLinkResource resource = keycloakProvider
+                .getCustomApiProxy(OrganizationIdentityProviderLinkResource.class);
+        try (Response response = resource.updateIdentityProviderLink(
+                realmName, organizationId, idpAlias, link)) {
+            if (response.getStatusInfo().getFamily() != Response.Status.Family.SUCCESSFUL) {
+                throw new KeycloakRepositoryException(
+                        "Failed to update identity provider '%s' link for organization '%s' (status=%s)",
+                        idpAlias,
+                        organizationId,
+                        response.getStatus());
+            }
+            logger.debug(
+                    "Updated identity provider '{}' link for organization '{}' (status={})",
+                    idpAlias,
+                    organizationId,
+                    response.getStatus());
         }
     }
 
@@ -130,19 +182,35 @@ public class OrganizationRepository {
         OrganizationResource resource = getResourceById(realmName, organizationId);
         OrganizationIdentityProviderResource idpResource = resource.identityProviders().get(idpAlias);
         try (Response response = idpResource.delete()) {
+            checkSuccess(response, "remove identity provider '%s' from organization '%s'", idpAlias, organizationId);
             logger.debug("Removed identity provider '{}' from organization '{}' (status={})", idpAlias, organizationId, response.getStatus());
         }
     }
 
+    /**
+     * Returns all members of the organization. The members endpoint is paginated by Keycloak (10 entries when no
+     * {@code max} is given), so the members are read page by page. {@code search(null, null, first, max)} is used
+     * because it exists in every supported admin client version, unlike {@code list(first, max)}.
+     */
     public List<MemberRepresentation> getMembers(String realmName, String organizationId) {
-        return getResourceById(realmName, organizationId)
-                .members()
-                .getAll();
+        OrganizationMembersResource membersResource = getResourceById(realmName, organizationId).members();
+
+        List<MemberRepresentation> allMembers = new ArrayList<>();
+        int first = 0;
+        List<MemberRepresentation> onePage;
+        do {
+            onePage = membersResource.search(null, null, first, PAGE_SIZE);
+            allMembers.addAll(onePage);
+            first += PAGE_SIZE;
+        } while (onePage.size() == PAGE_SIZE);
+
+        return allMembers;
     }
 
     public void addMember(String realmName, String organizationId, String userId) {
         OrganizationResource resource = getResourceById(realmName, organizationId);
         try (Response response = resource.members().addMember(userId)) {
+            checkSuccess(response, "add member '%s' to organization '%s'", userId, organizationId);
             logger.debug("Added member '{}' to organization '{}' (status={})", userId, organizationId, response.getStatus());
         }
     }
@@ -151,6 +219,7 @@ public class OrganizationRepository {
         OrganizationResource resource = getResourceById(realmName, organizationId);
         OrganizationMemberResource memberResource = resource.members().member(userId);
         try (Response response = memberResource.delete()) {
+            checkSuccess(response, "remove member '%s' from organization '%s'", userId, organizationId);
             logger.debug("Removed member '{}' from organization '{}' (status={})", userId, organizationId, response.getStatus());
         }
     }
@@ -168,6 +237,23 @@ public class OrganizationRepository {
         allOrganizations.addAll(onePage);
 
         return allOrganizations;
+    }
+
+    /**
+     * The admin client does not throw for methods that return a {@link Response}, so a 4xx/5xx from Keycloak would
+     * otherwise go unnoticed.
+     */
+    private static void checkSuccess(Response response, String action, Object... args) {
+        if (response.getStatusInfo().getFamily() == Response.Status.Family.SUCCESSFUL) return;
+
+        String body;
+        try {
+            body = response.readEntity(String.class);
+        } catch (RuntimeException e) {
+            body = "";
+        }
+        throw new ImportProcessingException("Cannot %s: HTTP %d %s",
+                String.format(action, args), response.getStatus(), body == null ? "" : body.trim());
     }
 
     private OrganizationsResource getOrganizationsResource(String realmName) {

@@ -4,7 +4,7 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>4.1.2</version>
+        <version>4.2.0</version>
         <relativePath />
     </parent>
 
@@ -107,7 +107,7 @@
         <pmd-plugin.version>3.25.0</pmd-plugin.version>
         <pmd.version>7.29.0</pmd.version>
         <reproducible-build-maven-plugin.version>0.17</reproducible-build-maven-plugin.version>
-        <resteasy.version>7.0.5.Final</resteasy.version>
+        <resteasy.version>7.0.6.Final</resteasy.version>
         <snakeyaml.version>2.7</snakeyaml.version>
         <graalvm.version>25.5.5.0.3</graalvm.version>
         <spotbugs-plugin.version>4.10.5.0</spotbugs-plugin.version>
@@ -117,7 +117,7 @@
         <wiremock-jre8.version>2.27.2</wiremock-jre8.version>
         <javax.ws.rs-api.version>2.1.1</javax.ws.rs-api.version>
         <assertj.version>3.27.7</assertj.version>
-        <nimbus-jose-jwt.version>10.9.1</nimbus-jose-jwt.version>
+        <nimbus-jose-jwt.version>10.10</nimbus-jose-jwt.version>
         <rhino.version>1.8.1</rhino.version>
 
         <sonar.projectKey>keycloak-config-cli</sonar.projectKey>
@@ -175,6 +175,15 @@
                 <version>${junit-jupiter.version}</version>
                 <scope>import</scope>
                 <type>pom</type>
+            </dependency>
+
+            <!-- Before keycloak-parent, whose Quarkus BOM (Keycloak 22+) would otherwise pin the epoll and tcnative jars to older Netty versions -->
+            <dependency>
+                <groupId>io.netty</groupId>
+                <artifactId>netty-bom</artifactId>
+                <version>${netty.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
             </dependency>
 
             <dependency>
@@ -237,14 +246,6 @@
                 <groupId>com.nimbusds</groupId>
                 <artifactId>nimbus-jose-jwt</artifactId>
                 <version>${nimbus-jose-jwt.version}</version>
-            </dependency>
-
-            <dependency>
-                <groupId>io.netty</groupId>
-                <artifactId>netty-bom</artifactId>
-                <version>${netty.version}</version>
-                <type>pom</type>
-                <scope>import</scope>
             </dependency>
 
             <dependency>
@@ -681,7 +682,6 @@
                 </executions>
             </plugin>
 
-            <!--
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-failsafe-plugin</artifactId>
@@ -693,7 +693,6 @@
                     </systemPropertyVariables>
                 </configuration>
             </plugin>
-            -->
 
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

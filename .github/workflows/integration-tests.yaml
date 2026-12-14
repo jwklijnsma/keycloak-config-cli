@@ -1,0 +1,52 @@
+# Scratch workflow for adorsys/keycloak-config-cli#1709 #1747 - not part of the PRs.
+name: Integration tests
+on:
+  push:
+    branches: [ci/verify-1709-1747]
+  workflow_dispatch:
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - keycloak: 26.8.1
+            client: 26.0.13
+          - keycloak: 26.5.5
+            client: 26.0.8
+          - keycloak: 26.0.5
+            client: 26.0.2
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - name: Fetch Maven wrapper distribution (retry on 429)
+        run: for i in 1 2 3 4 5; do ./mvnw -B -ntp -v >/dev/null && break; sleep $((i*20)); done
+      - name: Compatibility profile
+        run: |
+          if [[ "${{ matrix.keycloak }}" < "26.4.0" ]]; then echo "PROFILE=-Ppre-keycloak26-4" >> $GITHUB_ENV;
+          elif [[ "${{ matrix.keycloak }}" < "26.7.0" ]]; then echo "PROFILE=-Ppre-keycloak26-7" >> $GITHUB_ENV; fi
+      - name: Unit tests + affected ITs
+        run: |
+          set -o pipefail
+          ./mvnw -B -ntp -Dkeycloak.version=${{ matrix.keycloak }} -Dkeycloak.client.version=${{ matrix.client }} $PROFILE verify \
+            -Dtest='*Test' \
+            -Dit.test='ImportAuthenticationFlowsIT,ImportClientsIT,ImportIdentityProvidersIT' \
+            -Dsurefire.failIfNoSpecifiedTests=false -Dfailsafe.failIfNoSpecifiedTests=false \
+            -Dmaven.wagon.http.retryHandler.count=5 2>&1 | tee tests.log
+      - name: Show PMD violations
+        if: always()
+        run: if [ -f target/pmd.xml ]; then grep -B2 -A6 "<violation" target/pmd.xml || true; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: logs-${{ matrix.keycloak }}
+          path: |
+            tests.log
+            target/surefire-reports/*.txt
+            target/failsafe-reports/*.txt

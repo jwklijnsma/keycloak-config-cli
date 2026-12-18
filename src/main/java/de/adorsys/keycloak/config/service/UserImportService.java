@@ -50,7 +50,9 @@ import jakarta.ws.rs.BadRequestException;
 public class UserImportService {
     private static final Logger logger = LoggerFactory.getLogger(UserImportService.class);
 
-    private static final String[] ALWAYS_IGNORED_PROPERTIES_FOR_UPDATE = {"realmRoles", "clientRoles", "serviceAccountClientId", "attributes"};
+    private static final String[] ALWAYS_IGNORED_PROPERTIES_FOR_UPDATE = {
+            "id", "realmRoles", "clientRoles", "serviceAccountClientId", "attributes"
+    };
     private static final String USER_LABEL_FOR_INITIAL_CREDENTIAL = "initial";
 
     private final RealmRepository realmRepository;

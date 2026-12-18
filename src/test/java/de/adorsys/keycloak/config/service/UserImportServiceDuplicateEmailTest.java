@@ -147,6 +147,20 @@ class UserImportServiceDuplicateEmailTest {
     }
 
     @Test
+    void shouldUpdateMatchedUserByServerIdWhenImportContainsAnExportedId() {
+        givenRealm(false);
+        when(userRepository.search(REALM, "bob")).thenReturn(Optional.of(existing("destination-id", "bob")));
+        UserRepresentation imported = user("bob");
+        imported.setId("exported-id");
+        imported.setFirstName("Updated");
+
+        userImportService.doImport(realmImport(imported));
+
+        verify(userRepository).updateUser(eq(REALM),
+                argThat(u -> "destination-id".equals(u.getId()) && "Updated".equals(u.getFirstName())));
+    }
+
+    @Test
     void shouldMatchImportedUsernamesCaseInsensitively() {
         givenRealm(false);
         when(userRepository.searchByAttributes(REALM, EMAIL, "Bob", "Ross"))

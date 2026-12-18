@@ -161,9 +161,9 @@ class YamlFragmentIncludesTest {
                     - name: notes
                       config:
                         description:
-                          - |-
+                          - |- # preserve this literal value
                             $(file:UTF-8:notes.md)
-                        summary: |
+                        summary: >2- # folded value with explicit indent
                           Notes:
 
                           $(file:UTF-8:notes.md)
@@ -172,6 +172,20 @@ class YamlFragmentIncludesTest {
         String expanded = YamlFragmentIncludes.expand(content, PREFIX, SUFFIX, resolver("- first point\n- second point"));
 
         assertThat(expanded).isEqualTo(content);
+    }
+
+    @Test
+    void shouldExpandListAfterACommentThatMentionsABlockScalarHeader() {
+        String content = """
+                realm: demo
+                users:
+                  # YAML block syntax: |
+                  $(file:UTF-8:users.yaml)
+                """;
+
+        String expanded = YamlFragmentIncludes.expand(content, PREFIX, SUFFIX, resolver("- username: alice"));
+
+        assertThat(expanded).contains("  - username: alice").doesNotContain("$(file:");
     }
 
     @Test

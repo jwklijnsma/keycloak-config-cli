@@ -53,7 +53,7 @@ import java.util.regex.Pattern;
 final class YamlFragmentIncludes {
 
     private static final String FILE_LOOKUP = "file:";
-    private static final Pattern BLOCK_SCALAR_HEADER = Pattern.compile("(^|[\\s:-])[|>][1-9+-]{0,2}$");
+    private static final Pattern BLOCK_SCALAR_HEADER = Pattern.compile("(^|[\\s:-])[|>][1-9+-]{0,2}(?:[ \\t]+#.*)?$");
 
     private YamlFragmentIncludes() {
     }
@@ -80,7 +80,9 @@ final class YamlFragmentIncludes {
                 continue;
             }
 
-            blockScalarIndentation = BLOCK_SCALAR_HEADER.matcher(line.stripTrailing()).find() ? indentation : -1;
+            boolean isBlockScalarHeader = !line.stripLeading().startsWith("#")
+                    && BLOCK_SCALAR_HEADER.matcher(line.stripTrailing()).find();
+            blockScalarIndentation = isBlockScalarHeader ? indentation : -1;
             result.append(expandLine(line, prefix, suffix, resolver));
         }
         return result.toString();

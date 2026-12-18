@@ -40,6 +40,9 @@ public class KeycloakConfigProperties {
     private final String loginRealm;
 
     @NotBlank
+    private final String adminRealm;
+
+    @NotBlank
     private final String clientId;
 
     @NotNull
@@ -81,6 +84,7 @@ public class KeycloakConfigProperties {
 
     public KeycloakConfigProperties(
             @DefaultValue("master") String loginRealm,
+            @DefaultValue("master") String adminRealm,
             @DefaultValue("admin-cli") String clientId,
             String version,
             String url,
@@ -99,6 +103,7 @@ public class KeycloakConfigProperties {
             @DefaultValue TlsConfig tls
     ) {
         this.loginRealm = loginRealm;
+        this.adminRealm = adminRealm;
         this.clientId = clientId;
         this.version = version;
         this.url = url;
@@ -119,6 +124,10 @@ public class KeycloakConfigProperties {
 
     public String getLoginRealm() {
         return loginRealm;
+    }
+
+    public String getAdminRealm() {
+        return adminRealm;
     }
 
     public String getClientId() {

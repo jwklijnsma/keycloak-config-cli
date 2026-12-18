@@ -406,10 +406,10 @@ public class ClientImportService {
             // Keycloak 26.6.4+ treats 'realm-management' as an internal client and answers 403 to every update of it,
             // its roles and its protocol mappers (keycloak/keycloak#49427). Its authorization settings are imported
             // through the authz endpoints, which are still allowed, so skip only the client-level update.
-            if (status == 403 && REALM_MANAGEMENT_CLIENT_ID.equals(patchedClient.getClientId())) {
+            if (status == 403 && isKeycloakInternalClient(realmName, patchedClient.getClientId())) {
                 logger.warn("Keycloak does not allow updating the system client '{}' in realm '{}'; "
                         + "skipping its client properties, protocol mappers and client scopes. "
-                        + "Authorization settings are still imported.", REALM_MANAGEMENT_CLIENT_ID, realmName);
+                        + "Authorization settings are still imported.", patchedClient.getClientId(), realmName);
                 return false;
             }
 
@@ -431,6 +431,13 @@ public class ClientImportService {
 
         for (ClientRepresentation client : clients) {
             ClientRepresentation existingClient = getExistingClient(realmName, client);
+            if (isKeycloakInternalClient(realmName, existingClient.getClientId())) {
+                if (client.getAuthenticationFlowBindingOverrides() != null) {
+                    logger.warn("Skipping authentication flow overrides for internal client '{}' in realm '{}'",
+                            existingClient.getClientId(), realmName);
+                }
+                continue;
+            }
 
             updateAuthenticationFlowBindingOverrides(
                     realmName, existingClient, client.getAuthenticationFlowBindingOverrides()

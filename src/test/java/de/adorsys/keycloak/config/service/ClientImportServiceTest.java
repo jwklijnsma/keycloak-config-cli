@@ -35,6 +35,7 @@ import org.keycloak.representations.idm.ProtocolMapperRepresentation;
 import org.keycloak.representations.idm.authorization.ResourceServerRepresentation;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import jakarta.ws.rs.ForbiddenException;
@@ -249,6 +250,18 @@ class ClientImportServiceTest {
         service.doImport(realmImportWithClient("server-admin", "my-realm-realm"));
 
         verify(clientRepository, never()).getClientSecret(anyString(), anyString());
+        verify(clientRepository, never()).update(anyString(), any());
+    }
+
+    @Test
+    void shouldNotWriteBindingOverridesToInternalClientInConfiguredAdminRealm() {
+        ClientRepresentation existing = clientWithSecret("my-realm-realm");
+        when(clientRepository.getByClientId("server-admin", "my-realm-realm")).thenReturn(existing);
+        RealmImport realmImport = realmImportWithClient("server-admin", "my-realm-realm");
+        realmImport.getClients().getFirst().setAuthenticationFlowBindingOverrides(Map.of("browser", "browser"));
+
+        service.doImportDependencies(realmImport);
+
         verify(clientRepository, never()).update(anyString(), any());
     }
 

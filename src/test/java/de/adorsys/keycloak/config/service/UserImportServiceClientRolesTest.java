@@ -92,6 +92,7 @@ class UserImportServiceClientRolesTest {
 
     @Test
     void shouldSkipMissingRealmManagementRoleWithWarningAndAssignTheOthers() {
+        when(behaviors.isSkipUnavailableRealmManagementRoleAssignments()).thenReturn(true);
         when(roleRepository.getClientRolesByName(REALM, REALM_MANAGEMENT, List.of("query-clients")))
                 .thenThrow(new KeycloakRepositoryException(
                         "Cannot find client role '%s' for client '%s' within realm '%s'", "query-clients", REALM_MANAGEMENT, REALM));
@@ -107,6 +108,7 @@ class UserImportServiceClientRolesTest {
 
     @Test
     void shouldNotCallKeycloakWhenEveryRealmManagementRoleIsMissing() {
+        when(behaviors.isSkipUnavailableRealmManagementRoleAssignments()).thenReturn(true);
         when(roleRepository.getClientRolesByName(REALM, REALM_MANAGEMENT, List.of("query-clients")))
                 .thenThrow(new KeycloakRepositoryException("missing"));
 
@@ -118,6 +120,7 @@ class UserImportServiceClientRolesTest {
 
     @Test
     void shouldAssignRealmManagementRolesOneByOneWhenKeycloakRefusesTheBatch() {
+        when(behaviors.isSkipUnavailableRealmManagementRoleAssignments()).thenReturn(true);
         RoleRepresentation queryClients = role("query-clients");
         RoleRepresentation viewUsers = role("view-users");
         when(roleRepository.getClientRolesByName(REALM, REALM_MANAGEMENT, List.of("query-clients")))
@@ -140,6 +143,7 @@ class UserImportServiceClientRolesTest {
 
     @Test
     void shouldStillFailForOtherErrorsOnRealmManagementRoles() {
+        when(behaviors.isSkipUnavailableRealmManagementRoleAssignments()).thenReturn(true);
         RoleRepresentation queryClients = role("query-clients");
         when(roleRepository.getClientRolesByName(REALM, REALM_MANAGEMENT, List.of("query-clients")))
                 .thenReturn(List.of(queryClients));
@@ -149,6 +153,17 @@ class UserImportServiceClientRolesTest {
 
         RealmImport realmImport = realmImport(user(Map.of(REALM_MANAGEMENT, List.of("query-clients"))));
         assertThrows(InternalServerErrorException.class, () -> service.doImport(realmImport));
+    }
+
+    @Test
+    void shouldFailForMissingRealmManagementRoleByDefault() {
+        List<String> names = List.of("missing-role");
+        when(roleRepository.getClientRolesByName(REALM, REALM_MANAGEMENT, names))
+                .thenThrow(new KeycloakRepositoryException("missing"));
+
+        assertThrows(KeycloakRepositoryException.class,
+                () -> service.doImport(realmImport(user(Map.of(REALM_MANAGEMENT, names)))));
+        verify(roleRepository, never()).addClientRolesToUser(any(), any(), any(), anyList());
     }
 
     @Test
@@ -172,7 +187,8 @@ class UserImportServiceClientRolesTest {
     }
 
     @Test
-    void shouldSkipForbiddenRemovalOfRealmManagementRoles() {
+    void shouldFailWhenRealmManagementRoleRemovalIsForbiddenEvenWithMigrationOption() {
+        when(behaviors.isSkipUnavailableRealmManagementRoleAssignments()).thenReturn(true);
         when(roleRepository.getUserClientLevelRoles(REALM, USERNAME))
                 .thenReturn(Map.of(REALM_MANAGEMENT, List.of("view-users", "query-clients")));
         RoleRepresentation queryClients = role("query-clients");
@@ -181,7 +197,8 @@ class UserImportServiceClientRolesTest {
         doThrow(webException(ForbiddenException.class, 403)).when(roleRepository)
                 .removeClientRolesForUser(REALM, USERNAME, REALM_MANAGEMENT, List.of(queryClients));
 
-        assertDoesNotThrow(() -> service.doImport(realmImport(user(Map.of(REALM_MANAGEMENT, List.of("view-users"))))));
+        assertThrows(ForbiddenException.class,
+                () -> service.doImport(realmImport(user(Map.of(REALM_MANAGEMENT, List.of("view-users"))))));
 
         verify(roleRepository).removeClientRolesForUser(REALM, USERNAME, REALM_MANAGEMENT, List.of(queryClients));
     }

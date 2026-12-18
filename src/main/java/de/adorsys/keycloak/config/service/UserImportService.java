@@ -448,7 +448,8 @@ public class UserImportService {
                 List<String> clientRolesToAdd = searchForMissing(clientRolesToImport, existingClientLevelRoles);
                 if (clientRolesToAdd.isEmpty()) return;
 
-                if (isRealmManagementClient()) {
+                if (REALM_MANAGEMENT_CLIENT_ID.equals(clientId)
+                        && importConfigProperties.getBehaviors().isSkipUnavailableRealmManagementRoleAssignments()) {
                     addRealmManagementRoles(clientRolesToAdd);
                     return;
                 }
@@ -472,15 +473,7 @@ public class UserImportService {
                 logger.debug("Remove client-level roles {} for client '{}' from user '{}' in realm '{}'",
                         clientRolesToRemove, clientId, userToImport.getUsername(), realmName);
 
-                try {
-                    roleRepository.removeClientRolesForUser(realmName, userToImport.getUsername(), clientId, clientRoles);
-                } catch (WebApplicationException e) {
-                    if (!isRealmManagementClient() || !isForbidden(e)) throw e;
-
-                    logger.warn("Skipping the removal of client roles {} of client '{}' from user '{}' in realm '{}': "
-                                    + "Keycloak refused it with 403",
-                            clientRolesToRemove, clientId, userToImport.getUsername(), realmName);
-                }
+                roleRepository.removeClientRolesForUser(realmName, userToImport.getUsername(), clientId, clientRoles);
             }
 
             /**
@@ -533,10 +526,6 @@ public class UserImportService {
                                 + "With fine-grained admin permissions v2, some realm-management roles are not available "
                                 + "or cannot be assigned by the importing client.",
                         roleName, clientId, userToImport.getUsername(), realmName, reason);
-            }
-
-            private boolean isRealmManagementClient() {
-                return REALM_MANAGEMENT_CLIENT_ID.equals(clientId);
             }
 
             private boolean isForbidden(WebApplicationException e) {

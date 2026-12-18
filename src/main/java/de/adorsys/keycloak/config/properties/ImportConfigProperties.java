@@ -460,14 +460,18 @@ public class ImportConfigProperties {
         @NotNull
         private final Collection<String> userUpdateIgnoredProperties;
 
+        private final boolean skipUnavailableRealmManagementRoleAssignments;
+
         public ImportBehaviorsProperties(boolean syncUserFederation, boolean removeDefaultRoleFromUser, boolean skipAttributesForFederatedUser,
                                          boolean checksumWithCacheKey, @DefaultValue("continue") ChecksumChangedOption checksumChanged,
-                                         @DefaultValue("attributes") Collection<String> userUpdateIgnoredProperties) {
+                                         @DefaultValue("attributes") Collection<String> userUpdateIgnoredProperties,
+                                         @DefaultValue("false") boolean skipUnavailableRealmManagementRoleAssignments) {
             this.syncUserFederation = syncUserFederation;
             this.removeDefaultRoleFromUser = removeDefaultRoleFromUser;
             this.skipAttributesForFederatedUser = skipAttributesForFederatedUser;
             this.checksumWithCacheKey = checksumWithCacheKey;
             this.checksumChanged = checksumChanged;
+            this.skipUnavailableRealmManagementRoleAssignments = skipUnavailableRealmManagementRoleAssignments;
             this.userUpdateIgnoredProperties = normalizeStringCollection(
                     userUpdateIgnoredProperties == null ? List.of("attributes") : userUpdateIgnoredProperties
             );
@@ -503,6 +507,10 @@ public class ImportConfigProperties {
 
         public Collection<String> getUserUpdateIgnoredProperties() {
             return userUpdateIgnoredProperties;
+        }
+
+        public boolean isSkipUnavailableRealmManagementRoleAssignments() {
+            return skipUnavailableRealmManagementRoleAssignments;
         }
 
         public enum ChecksumChangedOption {

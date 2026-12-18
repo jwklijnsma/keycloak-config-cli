@@ -24,6 +24,7 @@ import de.adorsys.keycloak.config.properties.ImportConfigProperties;
 import de.adorsys.keycloak.config.properties.ImportConfigProperties.ImportProtectedRolesProperties;
 import de.adorsys.keycloak.config.properties.ImportConfigProperties.ImportProtectedRolesProperties.ProtectedRolesMode;
 import org.keycloak.representations.idm.RoleRepresentation;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
@@ -54,15 +55,19 @@ import java.util.Set;
 public class ProtectedRoleResolver {
 
     private static final Collection<String> BUILT_IN_PROTECTED_REALM_ROLES = List.of("admin", "create-realm");
-    private static final String ADMIN_REALM = "master";
     private static final String BUILT_IN_PROTECTED_CLIENT_ID = "realm-management";
     private static final String WILDCARD = "*";
 
+    private final String adminRealm;
     private final Set<String> protectedRealmRoles;
     private final Set<String> protectedAdminRealmRoles;
     private final Map<String, Set<String>> protectedClientRoles;
 
-    public ProtectedRoleResolver(ImportConfigProperties importConfigProperties) {
+    public ProtectedRoleResolver(
+            ImportConfigProperties importConfigProperties,
+            @Value("${keycloak.admin-realm:master}") String adminRealm
+    ) {
+        this.adminRealm = adminRealm;
         ImportProtectedRolesProperties protectedRolesProperties = importConfigProperties.getProtectedRoles();
         Set<String> realmRoles = new HashSet<>();
         Set<String> adminRealmRoles = new HashSet<>();
@@ -96,7 +101,7 @@ public class ProtectedRoleResolver {
         if (protectedRealmRoles.contains(roleName)) {
             return true;
         }
-        return ADMIN_REALM.equals(realmName) && protectedAdminRealmRoles.contains(roleName);
+        return adminRealm.equals(realmName) && protectedAdminRealmRoles.contains(roleName);
     }
 
     public boolean isClientRoleProtected(String clientId, String roleName) {

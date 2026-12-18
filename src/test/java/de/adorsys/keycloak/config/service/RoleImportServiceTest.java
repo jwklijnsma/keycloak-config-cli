@@ -133,7 +133,7 @@ class RoleImportServiceTest {
                 roleRepository,
                 importConfigProperties,
                 stateService,
-                new ProtectedRoleResolver(importConfigProperties)
+                new ProtectedRoleResolver(importConfigProperties, "master")
         );
     }
 

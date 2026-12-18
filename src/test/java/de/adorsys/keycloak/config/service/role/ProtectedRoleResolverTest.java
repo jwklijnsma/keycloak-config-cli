@@ -49,7 +49,20 @@ class ProtectedRoleResolverTest {
     private static ProtectedRoleResolver resolverFor(ImportProtectedRolesProperties protectedRolesProperties) {
         ImportConfigProperties importConfigProperties = mock(ImportConfigProperties.class);
         when(importConfigProperties.getProtectedRoles()).thenReturn(protectedRolesProperties);
-        return new ProtectedRoleResolver(importConfigProperties);
+        return new ProtectedRoleResolver(importConfigProperties, MASTER);
+    }
+
+    @Test
+    void protectsBuiltInRolesInTheConfiguredServerAdminRealm() {
+        ImportConfigProperties properties = mock(ImportConfigProperties.class);
+        when(properties.getProtectedRoles()).thenReturn(new ImportProtectedRolesProperties(
+                ProtectedRolesMode.ADD, List.of(), Map.of()));
+        ProtectedRoleResolver resolver = new ProtectedRoleResolver(properties, "server-admin");
+
+        assertTrue(resolver.isRealmRoleProtected("server-admin", "admin"));
+        assertTrue(resolver.isRealmRoleProtected("server-admin", "create-realm"));
+        assertFalse(resolver.isRealmRoleProtected(MASTER, "admin"));
+        assertTrue(resolver.isClientRoleProtected("realm-management", "manage-users"));
     }
 
     @Nested

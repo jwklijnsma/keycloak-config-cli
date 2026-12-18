@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Signed JWT client assertions (`keycloak.client-assertion-file`) with `keycloak.grant-type=client_credentials` now work in the images for Keycloak 21 to 26.0. These images use a Keycloak admin client before 26.0.4, which requires a client secret for `client_credentials`, so keycloak-config-cli failed at startup with `clientSecret required with grant_type=client_credentials`.
 - Read all organization members page by page; Keycloak returns only the first 10 members without paging, which left stale members in place with `import.managed.organization=full` and caused duplicate `addMember` calls with `no-delete` [#1802](https://github.com/adorsys/keycloak-config-cli/issues/1802)
 - Check the HTTP status of organization member, identity provider, update and delete calls, so Keycloak errors are reported instead of only logged at debug level; one failing organization no longer stops the import of the following organizations [#1802](https://github.com/adorsys/keycloak-config-cli/issues/1802)
+- Read the clients page by page when importing client roles; listing every client of the realm in one request ran past the Keycloak transaction timeout in realms with many clients and failed with a `JsonMappingException` on the cut-off response [#1799](https://github.com/adorsys/keycloak-config-cli/issues/1799)
 
 ## [6.6.0] - 2026-11-24
 

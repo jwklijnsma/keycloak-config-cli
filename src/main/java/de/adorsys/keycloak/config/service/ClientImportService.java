@@ -42,6 +42,7 @@ import org.keycloak.representations.idm.ProtocolMapperRepresentation;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
@@ -70,7 +71,6 @@ public class ClientImportService {
     };
 
     public static final String REALM_MANAGEMENT_CLIENT_ID = "realm-management";
-    private static final String MASTER_REALM = "master";
     public static final String ADMIN_PERMISSIONS_CLIENT_ID = "admin-permissions";
 
     private final ClientRepository clientRepository;
@@ -79,6 +79,7 @@ public class ClientImportService {
     private final ImportConfigProperties importConfigProperties;
     private final StateService stateService;
     private final KeycloakProvider keycloakProvider;
+    private final String adminRealm;
 
     @Autowired
     public ClientImportService(
@@ -87,13 +88,15 @@ public class ClientImportService {
             AuthenticationFlowRepository authenticationFlowRepository,
             ImportConfigProperties importConfigProperties,
             StateService stateService,
-            KeycloakProvider keycloakProvider) {
+            KeycloakProvider keycloakProvider,
+            @Value("${keycloak.admin-realm:master}") String adminRealm) {
         this.clientRepository = clientRepository;
         this.clientScopeRepository = clientScopeRepository;
         this.authenticationFlowRepository = authenticationFlowRepository;
         this.importConfigProperties = importConfigProperties;
         this.stateService = stateService;
         this.keycloakProvider = keycloakProvider;
+        this.adminRealm = adminRealm;
     }
 
     public void doImport(RealmImport realmImport) {
@@ -145,7 +148,7 @@ public class ClientImportService {
                 .filter(client -> !KeycloakUtil.isDefaultClient(client)
                         && !importedClients.contains(client.getClientId())
                         && (!isState || stateClients.contains(client.getClientId()))
-                        && !(Objects.equals(realmImport.getRealm(), "master")
+                        && !(Objects.equals(realmImport.getRealm(), adminRealm)
                                 && client.getClientId().endsWith("-realm"))
                         && !(ADMIN_PERMISSIONS_CLIENT_ID.equals(client.getClientId())
                                 && keycloakProvider.isFgapV2Active())
@@ -365,11 +368,11 @@ public class ClientImportService {
      * Mirrors Keycloak's {@code ClientPermissions#isInternal}: {@code realm-management} in every realm
      * and the {@code <realm>-realm} clients of the master realm.
      */
-    static boolean isKeycloakInternalClient(String realmName, String clientId) {
+    boolean isKeycloakInternalClient(String realmName, String clientId) {
         if (clientId == null) {
             return false;
         }
-        if (MASTER_REALM.equals(realmName)) {
+        if (adminRealm.equals(realmName)) {
             return clientId.endsWith("-realm");
         }
         return REALM_MANAGEMENT_CLIENT_ID.equals(clientId);

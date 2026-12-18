@@ -42,7 +42,9 @@ import jakarta.ws.rs.ForbiddenException;
 import static de.adorsys.keycloak.config.properties.ImportConfigProperties.ImportManagedProperties.ImportManagedPropertiesValues.FULL;
 import static de.adorsys.keycloak.config.properties.ImportConfigProperties.ImportManagedProperties.ImportManagedPropertiesValues.NO_DELETE;
 import static de.adorsys.keycloak.config.service.ClientImportService.REALM_MANAGEMENT_CLIENT_ID;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -87,8 +89,16 @@ class ClientImportServiceTest {
                 authenticationFlowRepository,
                 importConfigProperties,
                 stateService,
-                keycloakProvider
+                keycloakProvider,
+                "server-admin"
         );
+    }
+
+    @Test
+    void shouldRecognizeInternalClientsInTheConfiguredServerAdminRealm() {
+        assertTrue(service.isKeycloakInternalClient("server-admin", "application-realm"));
+        assertFalse(service.isKeycloakInternalClient("master", "application-realm"));
+        assertTrue(service.isKeycloakInternalClient("master", "realm-management"));
     }
 
     @Test
@@ -231,12 +241,12 @@ class ClientImportServiceTest {
     }
 
     @Test
-    void shouldNotReadSecretOfRealmClientInMasterRealm() {
+    void shouldNotReadSecretOfRealmClientInConfiguredAdminRealm() {
         ClientRepresentation existing = clientWithSecret("my-realm-realm");
-        when(clientRepository.searchByClientId("master", "my-realm-realm")).thenReturn(Optional.of(existing));
+        when(clientRepository.searchByClientId("server-admin", "my-realm-realm")).thenReturn(Optional.of(existing));
         when(clientRepository.getClientSecret(anyString(), anyString())).thenThrow(new ForbiddenException());
 
-        service.doImport(realmImportWithClient("master", "my-realm-realm"));
+        service.doImport(realmImportWithClient("server-admin", "my-realm-realm"));
 
         verify(clientRepository, never()).getClientSecret(anyString(), anyString());
         verify(clientRepository, never()).update(anyString(), any());

@@ -67,7 +67,7 @@ import java.util.stream.Collectors;
 @ConditionalOnProperty(prefix = "run", name = "operation", havingValue = "IMPORT", matchIfMissing = true)
 @ConditionalOnKeycloakVersion26OrNewer
 public class OrganizationGroupImportService {
-    private static final String GROUPS = "groups";
+    static final String GROUPS = "groups";
     private static final String SUB_GROUPS = "subGroups";
     private static final String PATH_SEPARATOR = "/";
 
@@ -185,6 +185,7 @@ public class OrganizationGroupImportService {
                 groupRepository.addMember(ctx.realmName(), ctx.orgId(), groupId, userId(ctx, username, path));
             }
         }
+        if (importConfigProperties.getManaged().getOrganization() != ImportManagedPropertiesValues.FULL) return;
         for (String username : existingUsernames) {
             if (!declaredUsernames.contains(username)) {
                 groupRepository.removeMember(ctx.realmName(), ctx.orgId(), groupId, userId(ctx, username, path));
@@ -220,7 +221,6 @@ public class OrganizationGroupImportService {
 
     @SuppressWarnings("unchecked")
     private static List<DeclaredGroup> parseList(Object raw, String property) {
-        if (raw == null) return List.of();
         if (!(raw instanceof Collection<?> rawGroups)) {
             throw new ImportProcessingException("Organization '%s' must be a list", property);
         }
@@ -235,9 +235,17 @@ public class OrganizationGroupImportService {
                     group.get("description") == null ? null : String.valueOf(group.get("description")),
                     group.containsKey("attributes") ? toAttributes(group.get("attributes")) : null,
                     group.containsKey(SUB_GROUPS) ? parseList(group.get(SUB_GROUPS), SUB_GROUPS) : null,
-                    group.containsKey("members") ? toStrings(group.get("members")) : null));
+                    group.containsKey("members") ? parseMembers(group.get("members")) : null));
         }
         return groups;
+    }
+
+    private static List<String> parseMembers(Object raw) {
+        if (!(raw instanceof Collection<?> members)
+                || members.stream().anyMatch(member -> !(member instanceof String username) || username.isBlank())) {
+            throw new ImportProcessingException("Organization group 'members' must be a list of usernames");
+        }
+        return members.stream().map(String.class::cast).distinct().toList();
     }
 
     private static Map<String, List<String>> toAttributes(Object raw) {

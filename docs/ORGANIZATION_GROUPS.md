@@ -22,3 +22,5 @@ organizations:
 - Leaving out `groups` leaves the organization's groups untouched.
 - Keycloak does not support role mappings on organization groups, so `realmRoles`/`clientRoles` are not available here.
 - On Keycloak versions older than 26.6, declared organization groups are skipped with a warning.
+
+In `no-delete` mode, imports retain existing groups and memberships. In `full` mode, use an explicit empty list to clear groups, subgroups, or memberships. A null list is invalid.

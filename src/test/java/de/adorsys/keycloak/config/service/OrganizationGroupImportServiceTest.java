@@ -20,6 +20,7 @@
 
 package de.adorsys.keycloak.config.service;
 
+import de.adorsys.keycloak.config.exception.ImportProcessingException;
 import de.adorsys.keycloak.config.model.OrganizationGroupRepresentation;
 import de.adorsys.keycloak.config.properties.ImportConfigProperties;
 import de.adorsys.keycloak.config.properties.ImportConfigProperties.ImportManagedProperties.ImportManagedPropertiesValues;
@@ -37,6 +38,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -72,6 +74,29 @@ class OrganizationGroupImportServiceTest {
     @Test
     void parse_shouldReturnNullWhenGroupsAreNotDeclared() {
         assertThat(OrganizationGroupImportService.parse(Map.of("alias", "acme"))).isEmpty();
+    }
+
+    @Test
+    void parse_shouldRejectNullGroupsInsteadOfTreatingThemAsAnEmptyList() {
+        Map<String, Object> raw = new HashMap<>();
+        raw.put("groups", null);
+
+        assertThatThrownBy(() -> OrganizationGroupImportService.parse(raw))
+                .isInstanceOf(ImportProcessingException.class)
+                .hasMessageContaining("'groups' must be a list");
+    }
+
+    @Test
+    void importGroups_shouldKeepExistingMembersInNoDeleteMode() {
+        when(managed.getOrganization()).thenReturn(ImportManagedPropertiesValues.NO_DELETE);
+        when(repository.getChildren(REALM, ORG, null)).thenReturn(List.of(existing("g1", "engineering")));
+        when(repository.getGroup(REALM, ORG, "g1")).thenReturn(full("g1", "engineering", null, null));
+        when(repository.getMemberUsernames(REALM, ORG, "g1")).thenReturn(List.of("alice"));
+
+        service.importGroups(REALM, ORG, "acme",
+                List.of(new DeclaredGroup("engineering", null, null, null, List.of())));
+
+        verify(repository, never()).removeMember(anyString(), anyString(), anyString(), anyString());
     }
 
     @Test

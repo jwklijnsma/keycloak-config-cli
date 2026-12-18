@@ -134,6 +134,7 @@ public class OrganizationImportService {
      */
     private static OrganizationRepresentation toOrganizationRepresentation(Map<String, Object> rawOrganization) {
         Map<String, Object> sanitized = new LinkedHashMap<>(rawOrganization);
+        sanitized.remove(OrganizationGroupImportService.GROUPS);
         if (rawOrganization.get(IDENTITY_PROVIDERS) instanceof Collection<?> rawIdentityProviders) {
             sanitized.put(IDENTITY_PROVIDERS, rawIdentityProviders.stream()
                     .map(OrganizationImportService::withoutIdentityProviderLinkSettings)

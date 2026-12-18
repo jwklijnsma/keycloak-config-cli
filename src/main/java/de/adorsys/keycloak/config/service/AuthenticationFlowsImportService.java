@@ -20,6 +20,7 @@
 
 package de.adorsys.keycloak.config.service;
 
+import de.adorsys.keycloak.config.exception.ImportProcessingException;
 import de.adorsys.keycloak.config.exception.InvalidImportException;
 import de.adorsys.keycloak.config.factory.UsedAuthenticationFlowWorkaroundFactory;
 import de.adorsys.keycloak.config.model.RealmImport;
@@ -402,11 +403,13 @@ public class AuthenticationFlowsImportService {
         }
 
         UsedAuthenticationFlowWorkaroundFactory.UsedAuthenticationFlowWorkaround workaround = workaroundFactory.buildFor(realmImport);
-        workaround.disableTopLevelFlowIfNeeded(topLevelFlowToImport.getAlias());
-
-        final Map<String, Map<String, String>> overrides = workaround.removeFlowOverridesInClients(patchedAuthenticationFlow);
-
+        Map<String, Map<String, String>> overrides = Map.of();
+        boolean replacingFlow = false;
+        RuntimeException replacementFailure = null;
         try {
+            workaround.disableTopLevelFlowIfNeeded(topLevelFlowToImport.getAlias());
+            overrides = workaround.removeFlowOverridesInClients(patchedAuthenticationFlow);
+            replacingFlow = true;
             authenticatorConfigImportService.deleteAuthenticationConfigs(realmImport, patchedAuthenticationFlow);
             authenticationFlowRepository.delete(realmImport.getRealm(), patchedAuthenticationFlow.getId());
             authenticationFlowRepository.createTopLevel(realmImport.getRealm(), patchedAuthenticationFlow);
@@ -415,27 +418,38 @@ public class AuthenticationFlowsImportService {
                     realmImport.getRealm(), topLevelFlowToImport.getAlias()
             );
             executionFlowsImportService.createExecutionsAndExecutionFlows(realmImport, topLevelFlowToImport, createdTopLevelFlow);
+        } catch (RuntimeException failure) {
+            replacementFailure = failure;
+            if (replacingFlow) {
+                workaround.preserveBrokerBackup();
+            }
+            throw failure;
         } finally {
+            RuntimeException restorationFailure = null;
             try {
                 workaround.restoreClientOverrides(overrides);
             } catch (RuntimeException ex) {
-                logger.warn(
-                        "Could not restore client authentication flow overrides in realm '{}' after recreating flow '{}'",
-                        realmImport.getRealm(),
-                        topLevelFlowToImport.getAlias(),
-                        ex
-                );
+                restorationFailure = ex;
             }
 
             try {
                 workaround.resetFlowIfNeeded();
             } catch (RuntimeException ex) {
-                logger.warn(
-                        "Could not reset realm flow bindings in realm '{}' after recreating flow '{}'",
-                        realmImport.getRealm(),
-                        topLevelFlowToImport.getAlias(),
-                        ex
-                );
+                if (restorationFailure == null) {
+                    restorationFailure = ex;
+                } else {
+                    restorationFailure.addSuppressed(ex);
+                }
+            }
+
+            if (restorationFailure != null) {
+                if (replacementFailure != null) {
+                    replacementFailure.addSuppressed(restorationFailure);
+                } else {
+                    throw new ImportProcessingException(
+                            "Could not restore authentication flow bindings in realm '%s'".formatted(realmImport.getRealm()),
+                            restorationFailure);
+                }
             }
         }
     }

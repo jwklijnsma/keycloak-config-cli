@@ -86,6 +86,9 @@ public class UsedAuthenticationFlowWorkaroundFactory {
         private String registrationFlow;
         private String resetCredentialsFlow;
         private String realmFirstBrokerLoginFlow;
+        private String brokerBackupAlias;
+        private String brokerBackupId;
+        private boolean preserveBrokerBackup;
 
         private UsedAuthenticationFlowWorkaround(RealmImport realmImport) {
             this.realmImport = realmImport;
@@ -94,13 +97,13 @@ public class UsedAuthenticationFlowWorkaroundFactory {
         public void disableTopLevelFlowIfNeeded(String topLevelFlowAlias) {
             RealmRepresentation existingRealm = realmRepository.get(realmImport.getRealm());
 
+            disableRealmFirstBrokerLoginFlowIfNeeded(topLevelFlowAlias, existingRealm);
             disableBrowserFlowIfNeeded(topLevelFlowAlias, existingRealm);
             disableDirectGrantFlowIfNeeded(topLevelFlowAlias, existingRealm);
             disableClientAuthenticationFlowIfNeeded(topLevelFlowAlias, existingRealm);
             disableDockerAuthenticationFlowIfNeeded(topLevelFlowAlias, existingRealm);
             disableRegistrationFlowIfNeeded(topLevelFlowAlias, existingRealm);
             disableResetCredentialsFlowIfNeeded(topLevelFlowAlias, existingRealm);
-            disableRealmFirstBrokerLoginFlowIfNeeded(topLevelFlowAlias, existingRealm);
             disableFirstBrokerLoginFlowsIfNeeded(topLevelFlowAlias, existingRealm);
             disablePostBrokerLoginFlowsIfNeeded(topLevelFlowAlias, existingRealm);
         }
@@ -127,7 +130,8 @@ public class UsedAuthenticationFlowWorkaroundFactory {
                         clientBinding.put(flowBinding.getKey(), flowBinding.getValue());
 
                         // Search or create temporary auth flow
-                        final String temporaryClientFlow = createTemporaryClientFlow(patchedAuthenticationFlow);
+                        final String temporaryClientFlow = brokerBackupId != null
+                                ? brokerBackupId : createTemporaryClientFlow(patchedAuthenticationFlow);
 
                         authenticationFlowBindingOverrides.put(flowBinding.getKey(), temporaryClientFlow);
                         updateClient = true;
@@ -148,6 +152,7 @@ public class UsedAuthenticationFlowWorkaroundFactory {
          * @param clientsWithFlow map "client" -> "auth name" -> "flow id" to restore flow overrides.
          */
         public void restoreClientOverrides(Map<String, Map<String, String>> clientsWithFlow) {
+            if (preserveBrokerBackup) return;
             boolean removeTemporaryFlow = false;
 
             // restore overrides with the new patched flow
@@ -329,19 +334,26 @@ public class UsedAuthenticationFlowWorkaroundFactory {
         }
 
         private void disableRealmFirstBrokerLoginFlow(RealmRepresentation existingRealm, String currentFlow) {
-            String otherFlowAlias = searchTemporaryCreatedTopLevelFlowForReplacement();
-
+            brokerBackupAlias = "kccli-broker-backup-" + UUID.randomUUID();
+            brokerBackupId = authenticationFlowRepository.copy(realmImport.getRealm(), currentFlow, brokerBackupAlias);
             realmFirstBrokerLoginFlow = currentFlow;
 
-            setRealmFirstBrokerLoginFlow(existingRealm, otherFlowAlias);
+            setRealmFirstBrokerLoginFlow(existingRealm, brokerBackupAlias);
             realmRepository.update(existingRealm);
+        }
+
+        public void preserveBrokerBackup() {
+            if (brokerBackupId == null) return;
+            logger.error("Broker flow '{}' in realm '{}' could not be recreated. The realm may still use the intact backup '{}'.",
+                    realmFirstBrokerLoginFlow, realmImport.getRealm(), brokerBackupAlias);
+            preserveBrokerBackup = true;
         }
 
         private void disableFirstBrokerLoginFlow(String realmName, IdentityProviderRepresentation identityProvider) {
             resetFirstBrokerLoginFlow.put(identityProvider.getAlias(), identityProvider
                     .getFirstBrokerLoginFlowAlias());
 
-            identityProvider.setFirstBrokerLoginFlowAlias(BUILT_IN_FIRST_BROKER_LOGIN_FLOW);
+            identityProvider.setFirstBrokerLoginFlowAlias(brokerBackupAlias != null ? brokerBackupAlias : BUILT_IN_FIRST_BROKER_LOGIN_FLOW);
             identityProviderRepository.update(realmName, identityProvider);
         }
 
@@ -349,11 +361,12 @@ public class UsedAuthenticationFlowWorkaroundFactory {
             resetPostBrokerLoginFlow.put(identityProvider.getAlias(), identityProvider
                     .getPostBrokerLoginFlowAlias());
 
-            identityProvider.setPostBrokerLoginFlowAlias(null);
+            identityProvider.setPostBrokerLoginFlowAlias(brokerBackupAlias);
             identityProviderRepository.update(realmName, identityProvider);
         }
 
         private String searchTemporaryCreatedTopLevelFlowForReplacement() {
+            if (brokerBackupAlias != null) return brokerBackupAlias;
             AuthenticationFlowRepresentation otherFlow;
 
             Optional<AuthenticationFlowRepresentation> maybeTemporaryCreatedFlow = searchForTemporaryCreatedFlow();
@@ -394,11 +407,17 @@ public class UsedAuthenticationFlowWorkaroundFactory {
         }
 
         public void resetFlowIfNeeded() {
+            if (preserveBrokerBackup) return;
             RealmRepresentation existingRealm = realmRepository.get(realmImport.getRealm());
 
             if (hasToResetFlows()) {
                 resetFlows(existingRealm);
                 realmRepository.update(existingRealm);
+            }
+
+            if (brokerBackupId != null && !Objects.equals(getRealmFirstBrokerLoginFlow(existingRealm), brokerBackupAlias)) {
+                authenticationFlowRepository.delete(realmImport.getRealm(), brokerBackupId);
+                brokerBackupId = null;
             }
 
             if (!flowInUse(existingRealm)) {

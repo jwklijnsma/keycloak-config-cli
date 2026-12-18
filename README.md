@@ -568,3 +568,7 @@ git push --follow-tags
 # Commercial support
 
 Checkout https://adorsys.com/en/products/keycloak-config-cli/ for commercial support.
+
+### Recovering a broker-flow replacement
+
+If recreating a flow bound as the realm first broker login flow fails after writes begin, the CLI leaves the working copy bound and exits with an error. Correct and re-import the intended flow with `firstBrokerLoginFlow` set explicitly. Confirm that the realm, identity providers, and clients point to their intended flows before removing any unused `kccli-broker-backup-*` copy.

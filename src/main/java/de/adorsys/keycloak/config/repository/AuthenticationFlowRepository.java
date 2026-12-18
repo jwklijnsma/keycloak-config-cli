@@ -37,6 +37,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.util.Assert;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -98,6 +99,15 @@ public class AuthenticationFlowRepository {
             );
 
             throw new ImportProcessingException(errorMessage, error);
+        }
+    }
+
+    public String copy(String realmName, String sourceAlias, String copyAlias) {
+        try (Response response = getFlowResources(realmName).copy(sourceAlias, Map.of("newName", copyAlias))) {
+            return CreatedResponseUtil.getCreatedId(response);
+        } catch (WebApplicationException error) {
+            throw new ImportProcessingException(
+                    "Cannot copy authentication flow '%s' in realm '%s'".formatted(sourceAlias, realmName), error);
         }
     }
 

@@ -35,6 +35,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -129,15 +130,32 @@ class UsedAuthenticationFlowWorkaroundFactoryTest {
 
     @Test
     void shouldMoveRealmFirstBrokerLoginFlowToTemporaryFlowAndBack() {
+        when(authenticationFlowRepository.copy(eq(REALM), eq(CUSTOM_FLOW), anyString())).thenReturn("backup-id");
         workaround.disableTopLevelFlowIfNeeded(CUSTOM_FLOW);
 
-        assertEquals(List.of(TEMPORARY_FLOW), firstBrokerLoginFlowUpdates);
+        String backup = firstBrokerLoginFlowUpdates.getFirst();
+        assertTrue(backup.startsWith("kccli-broker-backup-"));
         assertEquals("browser", existingRealm.getBrowserFlow());
+        verify(authenticationFlowRepository).copy(REALM, CUSTOM_FLOW, backup);
 
         workaround.resetFlowIfNeeded();
 
-        assertEquals(List.of(TEMPORARY_FLOW, CUSTOM_FLOW), firstBrokerLoginFlowUpdates);
-        verify(authenticationFlowRepository).delete(REALM, "temporary-flow-id");
+        assertEquals(List.of(backup, CUSTOM_FLOW), firstBrokerLoginFlowUpdates);
+        verify(authenticationFlowRepository).delete(REALM, "backup-id");
+    }
+
+    @Test
+    void shouldKeepTheIntactBackupBoundWhenReplacementFails() {
+        when(authenticationFlowRepository.copy(eq(REALM), eq(CUSTOM_FLOW), anyString())).thenReturn("backup-id");
+        workaround.disableTopLevelFlowIfNeeded(CUSTOM_FLOW);
+        String backup = firstBrokerLoginFlowUpdates.getFirst();
+
+        workaround.preserveBrokerBackup();
+        workaround.resetFlowIfNeeded();
+
+        assertEquals(backup, getFirstBrokerLoginFlow(existingRealm));
+        assertEquals(List.of(backup), firstBrokerLoginFlowUpdates);
+        verify(authenticationFlowRepository, never()).delete(REALM, "backup-id");
     }
 
     @Test

@@ -1,0 +1,1099 @@
+From cc173e797c297139dee176462884cd349b7d7057 Mon Sep 17 00:00:00 2001
+From: Jan Wiebe Klijnsma <janwiebek@gmail.com>
+Date: Thu, 31 Dec 2026 12:42:43 +0100
+Subject: [PATCH] fix: delete omitted organizations after the declared ones
+
+With import.managed.organization=full, organizations missing from the
+import were deleted before the declared ones were processed. When the
+import then failed, they were already gone. They are now deleted last.
+An omitted organization that holds the name or a domain of a declared
+one is still deleted right before it, because Keycloak would refuse the
+declared organization otherwise. A dry run plans the deletions first, so
+they stay visible when a planned creation ends the organization stage.
+
+Read the organization list once per import and look organizations up by
+id, instead of reading every page twice for each declared organization.
+
+Also reject the unpaged OrganizationsResource.search(String) and
+searchByAttribute(String), and cover the deletion behaviour with
+integration tests that run on the builds for Keycloak 26.0 to 26.3 too.
+---
+ .github/scripts/check_failsafe.py             |   9 +-
+ CHANGELOG.md                                  |   3 +-
+ pom.xml                                       |  12 ++
+ .../repository/OrganizationRepository.java    |  20 ++-
+ .../OrganizationRepository.java.legacy        |  12 +-
+ .../service/OrganizationImportService.java    |  87 ++++++++---
+ .../UnpagedAdminClientCallsTest.java          |   7 +
+ .../AbstractOrganizationDeletionIT.java       |  87 +++++++++++
+ .../ImportOrganizationsDeletionIT.java        |  85 +++++++++++
+ .../ImportOrganizationsNoDeleteIT.java        |  48 ++++++
+ .../OrganizationImportServiceTest.java        | 142 ++++++++++++++----
+ ...reate_realm_for_organization_deletion.json |   5 +
+ ...2_declare_first_and_last_organization.json |  26 ++++
+ .../41.1_create_realm_for_failed_import.json  |   5 +
+ ...port_organization_with_missing_member.json |  30 ++++
+ ...reate_realm_for_replaced_organization.json |   5 +
+ ...replace_organization_with_same_domain.json |  16 ++
+ ...eate_realm_for_organization_no_delete.json |   5 +
+ .../43.2_declare_last_organization.json       |  17 +++
+ 19 files changed, 555 insertions(+), 66 deletions(-)
+ create mode 100644 src/test/java/de/adorsys/keycloak/config/service/AbstractOrganizationDeletionIT.java
+ create mode 100644 src/test/java/de/adorsys/keycloak/config/service/ImportOrganizationsDeletionIT.java
+ create mode 100644 src/test/java/de/adorsys/keycloak/config/service/ImportOrganizationsNoDeleteIT.java
+ create mode 100644 src/test/resources/import-files/organizations/40.1_create_realm_for_organization_deletion.json
+ create mode 100644 src/test/resources/import-files/organizations/40.2_declare_first_and_last_organization.json
+ create mode 100644 src/test/resources/import-files/organizations/41.1_create_realm_for_failed_import.json
+ create mode 100644 src/test/resources/import-files/organizations/41.2_try-to_import_organization_with_missing_member.json
+ create mode 100644 src/test/resources/import-files/organizations/42.1_create_realm_for_replaced_organization.json
+ create mode 100644 src/test/resources/import-files/organizations/42.2_replace_organization_with_same_domain.json
+ create mode 100644 src/test/resources/import-files/organizations/43.1_create_realm_for_organization_no_delete.json
+ create mode 100644 src/test/resources/import-files/organizations/43.2_declare_last_organization.json
+
+diff --git a/.github/scripts/check_failsafe.py b/.github/scripts/check_failsafe.py
+index c6e7778..359c81b 100644
+--- a/.github/scripts/check_failsafe.py
++++ b/.github/scripts/check_failsafe.py
+@@ -44,6 +44,12 @@ def policy(version):
+         shouldFailImportWhenKeycloakRefusesAnOrganizationChange
+         shouldImportOrganizationGroups
+     """)
++    organization_deletion = scenarios("ImportOrganizationsDeletionIT", """
++        shouldUpdateTheLastOrganizationAndDeleteOnlyOmittedOnes
++        shouldKeepOmittedOrganizationsWhenTheImportFails
++        shouldReplaceAnOmittedOrganizationThatHoldsADeclaredDomain
++    """)
++    organization_deletion.update(scenarios("ImportOrganizationsNoDeleteIT", "shouldUpdateTheLastOrganizationAndKeepOmittedOnes"))
+ 
+     for suite in ("DefaultChecksumKeyIT", "PerResourceChecksumKeyIT", "FailWhenChecksumChangedIT"):
+         methods = ("hasToBeUpdated_with_multiple_files_fails" if suite == "FailWhenChecksumChangedIT"
+@@ -55,7 +61,7 @@ def policy(version):
+             expect_skip("#1909 cross-realm fixture, review when the guard is removed or 26.8.3 changes", cases)
+ 
+     if version == CURRENT:
+-        required.update(passkeys, organizations)
++        required.update(passkeys, organizations, organization_deletion)
+         old_authz = scenarios("ImportClientsIT", """
+             shouldAddAuthzPoliciesForRealmManagement
+             shouldUpdateAuthzPoliciesForRealmManagement
+@@ -73,6 +79,7 @@ def policy(version):
+     elif version == LEGACY:
+         excluded.update(dict.fromkeys(passkeys, "Pre-26 profile excludes passkey settings introduced in 26.7"))
+         excluded.update(dict.fromkeys(organizations, "pre-keycloak26 excludes ImportOrganizationsIT at compile time"))
++        excluded.update(dict.fromkeys(organization_deletion, "pre-keycloak26 excludes the organization deletion ITs at compile time"))
+         expect_skip("keycloak/keycloak#40689, review when moving off 25.0.1",
+                     scenarios("ImportParallelImportIT", "shouldUpdateRealm"))
+         expect_skip("Profile default values require 26.4", scenarios("ImportUserProfileIT", "shouldCreateRealmWithDefaultValue"))
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index bae09cb..5668c63 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+ ## [Unreleased]
+ 
+ ### Changed
++- **Possibly breaking:** Builds for Keycloak 26.0 to 26.3 now read all organizations page by page instead of only the first 10. With `import.managed.organization=full` (the default), organizations beyond the first 10 that are missing from the import are now deleted like all others, so an import file listing only some organizations can remove many more than before, including their managed members; previously they were silently left untouched. Preview the deletions with `--dry-run`, or set `import.managed.organization=no-delete` to keep organizations that are not declared. Updating an organization beyond the first 10 no longer tries to create it again [#1938](https://github.com/adorsys/keycloak-config-cli/issues/1938)
++- With `import.managed.organization=full`, organizations missing from the import are now deleted after the declared organizations have been imported, on all Keycloak versions. Until now they were deleted first, so they were lost even when the import then failed. An omitted organization that holds the name or a domain of a declared one is still deleted right before that one, because Keycloak would refuse the declared organization otherwise [#1938](https://github.com/adorsys/keycloak-config-cli/issues/1938)
+ - **Possibly breaking:** With `import.managed.identity-provider=full` / `import.managed.identity-provider-mapper=full` (the defaults), identity providers and mappers beyond the first 100 that are missing from the import are now deleted like all others, so an import file listing only some identity providers can remove many more than before; previously they were silently left untouched [#1800](https://github.com/adorsys/keycloak-config-cli/issues/1800)
+ - Organization import errors now fail the import with a non-zero exit code. Until now they were only logged as warnings and the run exited 0, so a Kubernetes Job reported success for a partly applied configuration. The import now fails when Keycloak refuses to create, update or delete an organization (for example a domain that another organization already uses), to add or remove a member, or to link or unlink an identity provider (for example an alias that does not exist), when a declared member user does not exist, and when an organization has no alias or the same alias is declared twice. Adding a member who already belongs to the organization, or linking an identity provider that is already linked, is still accepted [#1802](https://github.com/adorsys/keycloak-config-cli/issues/1802)
+ 
+@@ -18,7 +20,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+ - Import per-organization identity-provider link settings (`autoMembership` and `membershipType`) on Keycloak 26.8+, preserving alias-only imports and independently reconciling a shared identity provider for each organization [#1729](https://github.com/adorsys/keycloak-config-cli/issues/1729)
+ 
+ ### Fixed
+-- Builds for Keycloak 26.0 to 26.3 now read all organizations page by page instead of only the first 10. Until now, updating an organization beyond the first 10 tried to create it again, and `import.managed.organization=full` never removed it when it was missing from the import. The unit tests now also fail when code calls an Admin Client method that lists clients, identity providers, organizations or organization members without paging [#1938](https://github.com/adorsys/keycloak-config-cli/issues/1938)
+ - Keep the Netty libraries used by MockServer out of the executable JAR [#1903](https://github.com/adorsys/keycloak-config-cli/issues/1903).
+ - `import.managed.organization=full` no longer deletes an omitted organization that has pending or expired invitations. Keycloak deletes an organization's invitations with it, so the import removed invitations despite the documented rule that ordinary imports never delete them. The import now fails before deleting anything and names those organizations; add them to the import or delete their invitations first. Omitted organizations without invitations are still removed [#1730](https://github.com/adorsys/keycloak-config-cli/issues/1730)
+ - Two `ORGANIZATION_INVITATIONS` jobs for the same organization no longer send the same invitation twice when they share a lock directory (`ORGANIZATION_LOCK_DIRECTORY`, default under the Java temporary directory). Keycloak sends the email before it rejects the duplicate with 409, so overlapping jobs sent two emails and one job exited 1 [#1730](https://github.com/adorsys/keycloak-config-cli/issues/1730)
+diff --git a/pom.xml b/pom.xml
+index 7363598..219c119 100644
+--- a/pom.xml
++++ b/pom.xml
+@@ -896,6 +896,9 @@
+                                 <exclude>**/OrganizationGroupImportServiceTest.java</exclude>
+                                 <exclude>**/OrganizationRepositoryTest.java</exclude>
+                                 <exclude>**/ImportOrganizationsIT.java</exclude>
++                                <exclude>**/AbstractOrganizationDeletionIT.java</exclude>
++                                <exclude>**/ImportOrganizationsDeletionIT.java</exclude>
++                                <exclude>**/ImportOrganizationsNoDeleteIT.java</exclude>
+                                 <exclude>**/OrganizationVersionConditionTest.java</exclude>
+                                 <exclude>**/ImportRealmWithPasskeyPropertiesIT.java</exclude>
+                             </testExcludes>
+@@ -1043,6 +1046,9 @@ import org.keycloak.representations.userprofile.config.UPConfig;</token>
+                                 <exclude>**/OrganizationGroupImportServiceTest.java</exclude>
+                                 <exclude>**/OrganizationRepositoryTest.java</exclude>
+                                 <exclude>**/ImportOrganizationsIT.java</exclude>
++                                <exclude>**/AbstractOrganizationDeletionIT.java</exclude>
++                                <exclude>**/ImportOrganizationsDeletionIT.java</exclude>
++                                <exclude>**/ImportOrganizationsNoDeleteIT.java</exclude>
+                                 <exclude>**/OrganizationVersionConditionTest.java</exclude>
+                                 <exclude>**/ImportRealmWithPasskeyPropertiesIT.java</exclude>
+                             </testExcludes>
+@@ -1183,6 +1189,9 @@ import org.keycloak.representations.userprofile.config.UPConfig;</token>
+                                 <exclude>**/OrganizationGroupImportServiceTest.java</exclude>
+                                 <exclude>**/OrganizationRepositoryTest.java</exclude>
+                                 <exclude>**/ImportOrganizationsIT.java</exclude>
++                                <exclude>**/AbstractOrganizationDeletionIT.java</exclude>
++                                <exclude>**/ImportOrganizationsDeletionIT.java</exclude>
++                                <exclude>**/ImportOrganizationsNoDeleteIT.java</exclude>
+                                 <exclude>**/OrganizationVersionConditionTest.java</exclude>
+                                 <exclude>**/ImportRealmWithPasskeyPropertiesIT.java</exclude>
+                             </testExcludes>
+@@ -1310,6 +1319,9 @@ import org.keycloak.representations.userprofile.config.UPConfig;</token>
+                                 <exclude>**/OrganizationGroupImportServiceTest.java</exclude>
+                                 <exclude>**/OrganizationRepositoryTest.java</exclude>
+                                 <exclude>**/ImportOrganizationsIT.java</exclude>
++                                <exclude>**/AbstractOrganizationDeletionIT.java</exclude>
++                                <exclude>**/ImportOrganizationsDeletionIT.java</exclude>
++                                <exclude>**/ImportOrganizationsNoDeleteIT.java</exclude>
+                                 <exclude>**/OrganizationVersionConditionTest.java</exclude>
+                                 <exclude>**/ImportRealmWithPasskeyPropertiesIT.java</exclude>
+                             </testExcludes>
+diff --git a/src/main/java/de/adorsys/keycloak/config/repository/OrganizationRepository.java b/src/main/java/de/adorsys/keycloak/config/repository/OrganizationRepository.java
+index fd5b34f..cdf41e8 100644
+--- a/src/main/java/de/adorsys/keycloak/config/repository/OrganizationRepository.java
++++ b/src/main/java/de/adorsys/keycloak/config/repository/OrganizationRepository.java
+@@ -80,15 +80,19 @@ public class OrganizationRepository {
+                 .findFirst();
+     }
+ 
++    public OrganizationRepresentation getByAlias(String realmName, String alias) {
++        OrganizationRepresentation org = search(realmName, alias)
++                .orElseThrow(() -> new NotFoundException("Organization with alias '" + alias + "' not found"));
++        return getById(realmName, org.getId());
++    }
++
+     /**
+      * @return the organization; its domains are {@link RoutedOrganizationDomainRepresentation}s that carry the
+      *     identity provider routing of Keycloak 26.8+, which the admin client's representation drops
+      */
+-    public OrganizationRepresentation getByAlias(String realmName, String alias) {
+-        OrganizationRepresentation org = search(realmName, alias)
+-                .orElseThrow(() -> new NotFoundException("Organization with alias '" + alias + "' not found"));
+-        OrganizationRepresentation representation = getResourceById(realmName, org.getId()).toRepresentation();
+-        RoutedOrganizationDomainRepresentation.replaceDomains(representation, getDomains(realmName, org.getId()));
++    public OrganizationRepresentation getById(String realmName, String organizationId) {
++        OrganizationRepresentation representation = getResourceById(realmName, organizationId).toRepresentation();
++        RoutedOrganizationDomainRepresentation.replaceDomains(representation, getDomains(realmName, organizationId));
+         return representation;
+     }
+ 
+@@ -100,11 +104,15 @@ public class OrganizationRepository {
+         return domains == null ? List.of() : domains;
+     }
+ 
+-    public void create(String realmName, OrganizationRepresentation organization) {
++    /**
++     * @return the id of the created organization
++     */
++    public String create(String realmName, OrganizationRepresentation organization) {
+         OrganizationsResource organizationsResource = getOrganizationsResource(realmName);
+         try (Response response = organizationsResource.create(organization)) {
+             String createdId = CreatedResponseUtil.getCreatedId(response);
+             logger.debug("Created organization '{}' with id '{}'", organization.getAlias(), createdId);
++            return createdId;
+         } catch (WebApplicationException error) {
+             throw new ImportProcessingException(
+                     String.format("Cannot create organization '%s' in realm '%s': %s",
+diff --git a/src/main/java/de/adorsys/keycloak/config/repository/OrganizationRepository.java.legacy b/src/main/java/de/adorsys/keycloak/config/repository/OrganizationRepository.java.legacy
+index 71b3cbd..72a21e7 100644
+--- a/src/main/java/de/adorsys/keycloak/config/repository/OrganizationRepository.java.legacy
++++ b/src/main/java/de/adorsys/keycloak/config/repository/OrganizationRepository.java.legacy
+@@ -79,14 +79,22 @@ public class OrganizationRepository {
+     public OrganizationRepresentation getByAlias(String realmName, String alias) {
+         OrganizationRepresentation org = search(realmName, alias)
+                 .orElseThrow(() -> new NotFoundException("Organization with alias '" + alias + "' not found"));
+-        return getResourceById(realmName, org.getId()).toRepresentation();
++        return getById(realmName, org.getId());
+     }
+ 
+-    public void create(String realmName, OrganizationRepresentation organization) {
++    public OrganizationRepresentation getById(String realmName, String organizationId) {
++        return getResourceById(realmName, organizationId).toRepresentation();
++    }
++
++    /**
++     * @return the id of the created organization
++     */
++    public String create(String realmName, OrganizationRepresentation organization) {
+         OrganizationsResource organizationsResource = getOrganizationsResource(realmName);
+         try (Response response = organizationsResource.create(organization)) {
+             String createdId = CreatedResponseUtil.getCreatedId(response);
+             logger.debug("Created organization '{}' with id '{}'", organization.getAlias(), createdId);
++            return createdId;
+         } catch (WebApplicationException error) {
+             throw new ImportProcessingException(
+                     String.format("Cannot create organization '%s' in realm '%s': %s",
+diff --git a/src/main/java/de/adorsys/keycloak/config/service/OrganizationImportService.java b/src/main/java/de/adorsys/keycloak/config/service/OrganizationImportService.java
+index 9f87ad5..553da5f 100644
+--- a/src/main/java/de/adorsys/keycloak/config/service/OrganizationImportService.java
++++ b/src/main/java/de/adorsys/keycloak/config/service/OrganizationImportService.java
+@@ -212,33 +212,63 @@ public class OrganizationImportService {
+         return Optional.of(Boolean.parseBoolean(value.toString()));
+     }
+ 
++    /**
++     * Omitted organizations are deleted last, so an import that fails on a declared organization does not remove
++     * them. Only an organization that holds the name or a domain of a declared one is deleted right before that one,
++     * because Keycloak would refuse the declared organization otherwise.
++     */
+     private void createOrUpdateOrDeleteOrganizations(String realmName, List<OrganizationImport> organizations) {
+         List<OrganizationRepresentation> existingOrganizations = organizationRepository.getAll(realmName);
+-
+-        if (importConfigProperties.getManaged().getOrganization() == ImportManagedPropertiesValues.FULL) {
+-            deleteOrganizationsMissingInImport(realmName, organizations, existingOrganizations);
++        Map<String, String> existingIdsByAlias = existingOrganizations.stream()
++                .collect(Collectors.toMap(OrganizationRepresentation::getAlias, OrganizationRepresentation::getId));
++
++        List<OrganizationRepresentation> omittedOrganizations =
++                getOrganizationsToDelete(realmName, organizations, existingOrganizations);
++        if (importConfigProperties.isDryRun()) {
++            // A planned creation ends the organization stage of a dry run, so plan the deletions first
++            deleteOrganizations(realmName, omittedOrganizations);
++            omittedOrganizations = List.of();
+         }
+ 
+         for (OrganizationImport organization : organizations) {
+-            createOrUpdateOrganization(realmName, organization);
++            Map<Boolean, List<OrganizationRepresentation>> omittedByConflict = omittedOrganizations.stream()
++                    .collect(Collectors.partitioningBy(omitted -> isInConflict(omitted, organization)));
++            deleteOrganizations(realmName, omittedByConflict.get(true));
++            omittedOrganizations = omittedByConflict.get(false);
++
++            String existingId = existingIdsByAlias.get(organization.organization().getAlias());
++            createOrUpdateOrganization(realmName, organization, existingId);
+         }
++
++        deleteOrganizations(realmName, omittedOrganizations);
+     }
+ 
+-    private void deleteOrganizationsMissingInImport(
++    private static boolean isInConflict(OrganizationRepresentation omitted, OrganizationImport declared) {
++        String declaredName = declared.organization().getName();
++        if (declaredName != null && declaredName.equals(omitted.getName())) return true;
++        if (omitted.getDomains() == null) return false;
++
++        return omitted.getDomains().stream()
++                .anyMatch(domain -> declared.domains().stream()
++                        .anyMatch(declaredDomain -> declaredDomain.name().equalsIgnoreCase(domain.getName())));
++    }
++
++    /**
++     * Keycloak deletes an organization's invitations with it, and ordinary imports never delete invitations.
++     * Every omitted organization is checked before anything is changed, so the import fails without partial changes.
++     */
++    private List<OrganizationRepresentation> getOrganizationsToDelete(
+             String realmName,
+             List<OrganizationImport> organizations,
+             List<OrganizationRepresentation> existingOrganizations
+     ) {
++        if (importConfigProperties.getManaged().getOrganization() != ImportManagedPropertiesValues.FULL) return List.of();
++
+         List<OrganizationRepresentation> omittedOrganizations = existingOrganizations.stream()
+                 .filter(existingOrganization -> !hasOrganizationWithAlias(organizations, existingOrganization.getAlias()))
+                 .toList();
+-        if (!VersionUtil.ge(keycloakProvider.getKeycloakVersion(), INVITATIONS_MIN_VERSION)) {
+-            omittedOrganizations.forEach(organization -> deleteOrganization(realmName, organization));
+-            return;
+-        }
++        if (!supportsInvitations()) return omittedOrganizations;
+ 
+-        // Keycloak deletes an organization's invitations with it, and ordinary imports never delete invitations.
+-        // Check every omitted organization before deleting any, so the import fails without partial cleanup.
+         List<String> aliasesWithInvitations = omittedOrganizations.stream()
+                 .filter(organization -> invitationRepository.hasInvitations(realmName, organization.getId()))
+                 .map(OrganizationRepresentation::getAlias)
+@@ -246,18 +276,30 @@ public class OrganizationImportService {
+         if (!aliasesWithInvitations.isEmpty()) {
+             throw organizationsWithInvitationsError(realmName, aliasesWithInvitations);
+         }
++        return omittedOrganizations;
++    }
++
++    private void deleteOrganizations(String realmName, List<OrganizationRepresentation> organizations) {
++        if (!supportsInvitations()) {
++            organizations.forEach(organization -> deleteOrganization(realmName, organization));
++            return;
++        }
+ 
+-        for (OrganizationRepresentation omittedOrganization : omittedOrganizations) {
+-            invitationLock.withLock(omittedOrganization.getId(), () -> {
+-                if (invitationRepository.hasInvitations(realmName, omittedOrganization.getId())) {
+-                    throw organizationsWithInvitationsError(realmName, List.of(omittedOrganization.getAlias()));
++        for (OrganizationRepresentation organization : organizations) {
++            invitationLock.withLock(organization.getId(), () -> {
++                if (invitationRepository.hasInvitations(realmName, organization.getId())) {
++                    throw organizationsWithInvitationsError(realmName, List.of(organization.getAlias()));
+                 }
+-                deleteOrganization(realmName, omittedOrganization);
++                deleteOrganization(realmName, organization);
+                 return null;
+             });
+         }
+     }
+ 
++    private boolean supportsInvitations() {
++        return VersionUtil.ge(keycloakProvider.getKeycloakVersion(), INVITATIONS_MIN_VERSION);
++    }
++
+     private void deleteOrganization(String realmName, OrganizationRepresentation organization) {
+         logger.debug("Delete organization '{}' in realm '{}'", organization.getAlias(), realmName);
+         organizationRepository.delete(realmName, organization);
+@@ -276,20 +318,17 @@ public class OrganizationImportService {
+      * Therefore, identity providers are linked before the organization (and its domain routing) is updated, and
+      * unlinked afterwards. A new organization is created without domain routing, which the update then sets.
+      */
+-    private void createOrUpdateOrganization(String realmName, OrganizationImport organizationImport) {
++    private void createOrUpdateOrganization(String realmName, OrganizationImport organizationImport, String existingId) {
+         OrganizationRepresentation organization = organizationImport.organization();
+         String organizationAlias = organization.getAlias();
+ 
+-        OrganizationRepresentation existingOrganization;
+-        if (organizationRepository.search(realmName, organizationAlias).isPresent()) {
+-            existingOrganization = organizationRepository.getByAlias(realmName, organizationAlias);
+-        } else {
++        String organizationId = existingId;
++        if (organizationId == null) {
+             logger.debug("Create organization '{}' in realm '{}'", organizationAlias, realmName);
+-            organizationRepository.create(realmName, withoutDomainRouting(organizationImport));
+-            existingOrganization = organizationRepository.getByAlias(realmName, organizationAlias);
++            organizationId = organizationRepository.create(realmName, withoutDomainRouting(organizationImport));
+         }
+ 
+-        String organizationId = existingOrganization.getId();
++        OrganizationRepresentation existingOrganization = organizationRepository.getById(realmName, organizationId);
+         addIdentityProviderAssociations(realmName, organizationId, organization);
+         updateIdentityProviderLinkSettings(realmName, organizationId, organizationImport);
+         updateOrganizationIfNecessary(realmName, organizationImport, existingOrganization);
+diff --git a/src/test/java/de/adorsys/keycloak/config/repository/UnpagedAdminClientCallsTest.java b/src/test/java/de/adorsys/keycloak/config/repository/UnpagedAdminClientCallsTest.java
+index 467fb7b..390f7c4 100644
+--- a/src/test/java/de/adorsys/keycloak/config/repository/UnpagedAdminClientCallsTest.java
++++ b/src/test/java/de/adorsys/keycloak/config/repository/UnpagedAdminClientCallsTest.java
+@@ -69,6 +69,9 @@ class UnpagedAdminClientCallsTest {
+             RESOURCE_PACKAGE + "ClientsResource.findAll(Z)", "ClientRepository.getAll(realmName)",
+             RESOURCE_PACKAGE + "IdentityProvidersResource.findAll()", "IdentityProviderRepository.getAll(realmName)",
+             RESOURCE_PACKAGE + "OrganizationsResource.getAll()", "OrganizationRepository.getAll(realmName)",
++            RESOURCE_PACKAGE + "OrganizationsResource.search(Ljava/lang/String;)", "OrganizationRepository.getAll(realmName)",
++            RESOURCE_PACKAGE + "OrganizationsResource.searchByAttribute(Ljava/lang/String;)",
++            "OrganizationRepository.getAll(realmName)",
+             RESOURCE_PACKAGE + "OrganizationMembersResource.getAll()",
+             "OrganizationRepository.getMembers(realmName, organizationId)"
+     );
+@@ -96,6 +99,8 @@ class UnpagedAdminClientCallsTest {
+             "ClientsResource             | findAll | (Z)Ljava/util/List; | ClientRepository.getAll",
+             "IdentityProvidersResource   | findAll | ()Ljava/util/List;  | IdentityProviderRepository.getAll",
+             "OrganizationsResource       | getAll  | ()Ljava/util/List;  | OrganizationRepository.getAll",
++            "OrganizationsResource       | search  | (Ljava/lang/String;)Ljava/util/List; | OrganizationRepository.getAll",
++            "OrganizationsResource       | searchByAttribute | (Ljava/lang/String;)Ljava/util/List; | OrganizationRepository.getAll",
+             "OrganizationMembersResource | getAll  | ()Ljava/util/List;  | OrganizationRepository.getMembers",
+     })
+     void shouldReportAnUnpagedCallFromANewCaller(String type, String method, String descriptor, String alternative) {
+@@ -118,6 +123,8 @@ class UnpagedAdminClientCallsTest {
+                     + "| (Ljava/lang/String;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Integer;Ljava/lang/Integer;)Ljava/util/List;",
+             "org/keycloak/admin/client/resource/OrganizationsResource | list "
+                     + "| (Ljava/lang/Integer;Ljava/lang/Integer;)Ljava/util/List;",
++            "org/keycloak/admin/client/resource/OrganizationsResource | search "
++                    + "| (Ljava/lang/String;Ljava/lang/Boolean;Ljava/lang/Integer;Ljava/lang/Integer;)Ljava/util/List;",
+             "org/keycloak/admin/client/resource/OrganizationMembersResource | search "
+                     + "| (Ljava/lang/String;Ljava/lang/Boolean;Ljava/lang/Integer;Ljava/lang/Integer;)Ljava/util/List;",
+             // our own helpers
+diff --git a/src/test/java/de/adorsys/keycloak/config/service/AbstractOrganizationDeletionIT.java b/src/test/java/de/adorsys/keycloak/config/service/AbstractOrganizationDeletionIT.java
+new file mode 100644
+index 0000000..0b2e9b5
+--- /dev/null
++++ b/src/test/java/de/adorsys/keycloak/config/service/AbstractOrganizationDeletionIT.java
+@@ -0,0 +1,87 @@
++/*-
++ * ---license-start
++ * keycloak-config-cli
++ * ---
++ * Copyright (C) 2017 - 2021 adorsys GmbH & Co. KG @ https://adorsys.com
++ * ---
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ * ---license-end
++ */
++
++package de.adorsys.keycloak.config.service;
++
++import de.adorsys.keycloak.config.AbstractImportIT;
++import de.adorsys.keycloak.config.util.VersionUtil;
++import org.junit.jupiter.api.BeforeAll;
++import org.keycloak.representations.idm.OrganizationDomainRepresentation;
++import org.keycloak.representations.idm.OrganizationRepresentation;
++
++import java.util.List;
++import java.util.Map;
++import java.util.stream.Collectors;
++import java.util.stream.IntStream;
++
++import jakarta.ws.rs.core.Response;
++
++import static org.hamcrest.MatcherAssert.assertThat;
++import static org.hamcrest.Matchers.is;
++import static org.junit.jupiter.api.Assumptions.assumeTrue;
++
++/** Creates and reads organizations directly in Keycloak, independent of OrganizationRepository. */
++abstract class AbstractOrganizationDeletionIT extends AbstractImportIT {
++
++    AbstractOrganizationDeletionIT() {
++        this.resourcePath = "import-files/organizations";
++    }
++
++    @BeforeAll
++    static void requireOrganizations() {
++        assumeTrue(VersionUtil.ge(KEYCLOAK_VERSION, "26"), "organizations require Keycloak 26+");
++    }
++
++    /** Creates org-000, org-001, ... and returns their ids by alias. */
++    Map<String, String> createOrganizations(String realm, int count) {
++        IntStream.range(0, count).forEach(i -> createOrganization(realm, String.format("%03d", i)));
++        Map<String, String> ids = organizationIds(realm);
++        assertThat(ids.size(), is(count));
++        return ids;
++    }
++
++    Map<String, String> organizationIds(String realm) {
++        return organizations(realm).stream()
++                .collect(Collectors.toMap(OrganizationRepresentation::getAlias, OrganizationRepresentation::getId));
++    }
++
++    String description(String realm, String organizationId) {
++        return keycloakProvider.getInstance().realm(realm).organizations().get(organizationId)
++                .toRepresentation().getDescription();
++    }
++
++    private List<OrganizationRepresentation> organizations(String realm) {
++        return keycloakProvider.getInstance().realm(realm).organizations().search(null, null, 0, 1000);
++    }
++
++    private void createOrganization(String realm, String number) {
++        OrganizationDomainRepresentation domain = new OrganizationDomainRepresentation();
++        domain.setName("org-" + number + ".example");
++        OrganizationRepresentation organization = new OrganizationRepresentation();
++        organization.setAlias("org-" + number);
++        organization.setName("Org " + number);
++        organization.setEnabled(true);
++        organization.addDomain(domain);
++
++        try (Response response = keycloakProvider.getInstance().realm(realm).organizations().create(organization)) {
++            assertThat(response.getStatus(), is(201));
++        }
++    }
++}
+diff --git a/src/test/java/de/adorsys/keycloak/config/service/ImportOrganizationsDeletionIT.java b/src/test/java/de/adorsys/keycloak/config/service/ImportOrganizationsDeletionIT.java
+new file mode 100644
+index 0000000..552f9f1
+--- /dev/null
++++ b/src/test/java/de/adorsys/keycloak/config/service/ImportOrganizationsDeletionIT.java
+@@ -0,0 +1,85 @@
++/*-
++ * ---license-start
++ * keycloak-config-cli
++ * ---
++ * Copyright (C) 2017 - 2021 adorsys GmbH & Co. KG @ https://adorsys.com
++ * ---
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ * ---license-end
++ */
++
++package de.adorsys.keycloak.config.service;
++
++import de.adorsys.keycloak.config.exception.ImportProcessingException;
++import org.junit.jupiter.api.Order;
++import org.junit.jupiter.api.Test;
++import org.springframework.test.context.TestPropertySource;
++
++import java.io.IOException;
++import java.util.Map;
++import java.util.Set;
++
++import static org.hamcrest.MatcherAssert.assertThat;
++import static org.hamcrest.Matchers.containsString;
++import static org.hamcrest.Matchers.is;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++@TestPropertySource(properties = {
++        "import.managed.organization=full"
++})
++class ImportOrganizationsDeletionIT extends AbstractOrganizationDeletionIT {
++
++    /** 100 organizations are exactly one full page of OrganizationRepository. */
++    @Test
++    @Order(0)
++    void shouldUpdateTheLastOrganizationAndDeleteOnlyOmittedOnes() throws IOException {
++        String realm = "org-deletion-test";
++        doImport("40.1_create_realm_for_organization_deletion.json");
++        Map<String, String> before = createOrganizations(realm, 100);
++
++        doImport("40.2_declare_first_and_last_organization.json");
++
++        assertThat(organizationIds(realm), is(Map.of(
++                "org-000", before.get("org-000"),
++                "org-099", before.get("org-099"))));
++        assertThat(description(realm, before.get("org-099")), is("updated"));
++    }
++
++    @Test
++    @Order(1)
++    void shouldKeepOmittedOrganizationsWhenTheImportFails() throws IOException {
++        String realm = "org-failed-import-test";
++        doImport("41.1_create_realm_for_failed_import.json");
++        Map<String, String> before = createOrganizations(realm, 12);
++
++        ImportProcessingException error = assertThrows(ImportProcessingException.class,
++                () -> doImport("41.2_try-to_import_organization_with_missing_member.json"));
++
++        assertThat(error.getMessage(), containsString("Cannot add user 'absent-user' to organization 'new-org'"));
++        Map<String, String> after = organizationIds(realm);
++        after.remove("new-org");
++        assertThat(after, is(before));
++    }
++
++    @Test
++    @Order(2)
++    void shouldReplaceAnOmittedOrganizationThatHoldsADeclaredDomain() throws IOException {
++        String realm = "org-replacement-test";
++        doImport("42.1_create_realm_for_replaced_organization.json");
++        createOrganizations(realm, 2);
++
++        doImport("42.2_replace_organization_with_same_domain.json");
++
++        assertThat(organizationIds(realm).keySet(), is(Set.of("replacement")));
++    }
++}
+diff --git a/src/test/java/de/adorsys/keycloak/config/service/ImportOrganizationsNoDeleteIT.java b/src/test/java/de/adorsys/keycloak/config/service/ImportOrganizationsNoDeleteIT.java
+new file mode 100644
+index 0000000..57f6de3
+--- /dev/null
++++ b/src/test/java/de/adorsys/keycloak/config/service/ImportOrganizationsNoDeleteIT.java
+@@ -0,0 +1,48 @@
++/*-
++ * ---license-start
++ * keycloak-config-cli
++ * ---
++ * Copyright (C) 2017 - 2021 adorsys GmbH & Co. KG @ https://adorsys.com
++ * ---
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ * ---license-end
++ */
++
++package de.adorsys.keycloak.config.service;
++
++import org.junit.jupiter.api.Test;
++import org.springframework.test.context.TestPropertySource;
++
++import java.io.IOException;
++import java.util.Map;
++
++import static org.hamcrest.MatcherAssert.assertThat;
++import static org.hamcrest.Matchers.is;
++
++@TestPropertySource(properties = {
++        "import.managed.organization=no-delete"
++})
++class ImportOrganizationsNoDeleteIT extends AbstractOrganizationDeletionIT {
++
++    @Test
++    void shouldUpdateTheLastOrganizationAndKeepOmittedOnes() throws IOException {
++        String realm = "org-no-delete-test";
++        doImport("43.1_create_realm_for_organization_no_delete.json");
++        Map<String, String> before = createOrganizations(realm, 12);
++
++        doImport("43.2_declare_last_organization.json");
++
++        assertThat(organizationIds(realm), is(before));
++        assertThat(description(realm, before.get("org-011")), is("updated"));
++    }
++}
+diff --git a/src/test/java/de/adorsys/keycloak/config/service/OrganizationImportServiceTest.java b/src/test/java/de/adorsys/keycloak/config/service/OrganizationImportServiceTest.java
+index b1678f8..bb61727 100644
+--- a/src/test/java/de/adorsys/keycloak/config/service/OrganizationImportServiceTest.java
++++ b/src/test/java/de/adorsys/keycloak/config/service/OrganizationImportServiceTest.java
+@@ -93,6 +93,7 @@ class OrganizationImportServiceTest {
+         when(importConfigProperties.getManaged()).thenReturn(managedProperties);
+         when(managedProperties.getOrganization()).thenReturn(ImportManagedPropertiesValues.NO_DELETE);
+         when(keycloakProvider.getKeycloakVersion()).thenReturn("26.8.2");
++        when(organizationRepository.create(eq("test"), any())).thenReturn("org-a-id");
+ 
+         service = new OrganizationImportService(
+                 organizationRepository, invitationRepository, userRepository, importConfigProperties, keycloakProvider,
+@@ -132,11 +133,10 @@ class OrganizationImportServiceTest {
+         imported.put("groups", List.of(Map.of("name", "engineering")));
+         realmImport.setOrganizationsRaw(List.of(imported));
+ 
+-        when(organizationRepository.search(eq("test"), eq("org-a"))).thenReturn(Optional.empty());
+         OrganizationRepresentation created = new OrganizationRepresentation();
+         created.setAlias("org-a");
+         created.setId("org-a-id");
+-        when(organizationRepository.getByAlias(eq("test"), eq("org-a"))).thenReturn(created);
++        when(organizationRepository.getById("test", "org-a-id")).thenReturn(created);
+ 
+         service.doImport(realmImport);
+ 
+@@ -161,12 +161,11 @@ class OrganizationImportServiceTest {
+ 
+ 
+         when(organizationRepository.getAll("test")).thenReturn(List.of(existing));
+-        when(organizationRepository.search(eq("test"), eq("org-a"))).thenReturn(Optional.empty());
+ 
+         OrganizationRepresentation created = new OrganizationRepresentation();
+         created.setAlias("org-a");
+         created.setId("org-a-id");
+-        when(organizationRepository.getByAlias(eq("test"), eq("org-a"))).thenReturn(created);
++        when(organizationRepository.getById("test", "org-a-id")).thenReturn(created);
+ 
+         when(organizationRepository.getIdentityProviders(eq("test"), eq("org-a-id"))).thenReturn(Collections.emptyList());
+         when(organizationRepository.getMembers(eq("test"), eq("org-a-id"))).thenReturn(Collections.emptyList());
+@@ -198,12 +197,11 @@ class OrganizationImportServiceTest {
+ 
+         when(organizationRepository.getAll("test")).thenReturn(List.of(existing, withInvitations));
+         when(invitationRepository.hasInvitations("test", withInvitations.getId())).thenReturn(true);
+-        when(organizationRepository.search(eq("test"), eq("org-a"))).thenReturn(Optional.empty());
+ 
+         OrganizationRepresentation created = new OrganizationRepresentation();
+         created.setAlias("org-a");
+         created.setId("org-a-id");
+-        when(organizationRepository.getByAlias(eq("test"), eq("org-a"))).thenReturn(created);
++        when(organizationRepository.getById("test", "org-a-id")).thenReturn(created);
+ 
+         when(organizationRepository.getIdentityProviders(eq("test"), eq("org-a-id"))).thenReturn(Collections.emptyList());
+         when(organizationRepository.getMembers(eq("test"), eq("org-a-id"))).thenReturn(Collections.emptyList());
+@@ -228,12 +226,11 @@ class OrganizationImportServiceTest {
+         realmImport.setOrganizationsRaw(List.of(imported));
+ 
+         when(organizationRepository.getAll("test")).thenReturn(Collections.emptyList());
+-        when(organizationRepository.search(eq("test"), eq("org-a"))).thenReturn(Optional.empty());
+ 
+         OrganizationRepresentation created = new OrganizationRepresentation();
+         created.setAlias("org-a");
+         created.setId("org-a-id");
+-        when(organizationRepository.getByAlias(eq("test"), eq("org-a"))).thenReturn(created);
++        when(organizationRepository.getById("test", "org-a-id")).thenReturn(created);
+ 
+         when(organizationRepository.getIdentityProviders(eq("test"), eq("org-a-id"))).thenReturn(Collections.emptyList());
+ 
+@@ -266,12 +263,12 @@ class OrganizationImportServiceTest {
+         existing.setId("org-a-id");
+         existing.setAlias("org-a");
+         existing.setDescription("old-desc");
+-        when(organizationRepository.search(eq("test"), eq("org-a"))).thenReturn(Optional.of(existing));
++        when(organizationRepository.getAll("test")).thenReturn(List.of(existing));
+ 
+         OrganizationRepresentation resolved = new OrganizationRepresentation();
+         resolved.setId("org-a-id");
+         resolved.setAlias("org-a");
+-        when(organizationRepository.getByAlias(eq("test"), eq("org-a"))).thenReturn(resolved);
++        when(organizationRepository.getById("test", "org-a-id")).thenReturn(resolved);
+ 
+         IdentityProviderRepresentation idpToAdd = new IdentityProviderRepresentation();
+         idpToAdd.setAlias("idp-a");
+@@ -304,12 +301,11 @@ class OrganizationImportServiceTest {
+         realmImport.setOrganizationsRaw(List.of(imported));
+ 
+         when(organizationRepository.getAll("test")).thenReturn(Collections.emptyList());
+-        when(organizationRepository.search(eq("test"), eq("org-a"))).thenReturn(Optional.empty());
+ 
+         OrganizationRepresentation created = new OrganizationRepresentation();
+         created.setAlias("org-a");
+         created.setId("org-a-id");
+-        when(organizationRepository.getByAlias(eq("test"), eq("org-a"))).thenReturn(created);
++        when(organizationRepository.getById("test", "org-a-id")).thenReturn(created);
+ 
+         IdentityProviderRepresentation existingIdp = new IdentityProviderRepresentation();
+         existingIdp.setAlias("idp-old");
+@@ -338,12 +334,12 @@ class OrganizationImportServiceTest {
+         OrganizationRepresentation existing = new OrganizationRepresentation();
+         existing.setId("org-a-id");
+         existing.setAlias("org-a");
+-        when(organizationRepository.search(eq("test"), eq("org-a"))).thenReturn(Optional.of(existing));
++        when(organizationRepository.getAll("test")).thenReturn(List.of(existing));
+ 
+         OrganizationRepresentation resolved = new OrganizationRepresentation();
+         resolved.setId("org-a-id");
+         resolved.setAlias("org-a");
+-        when(organizationRepository.getByAlias(eq("test"), eq("org-a"))).thenReturn(resolved);
++        when(organizationRepository.getById("test", "org-a-id")).thenReturn(resolved);
+ 
+         IdentityProviderRepresentation idpKeep = new IdentityProviderRepresentation();
+         idpKeep.setAlias("idp-keep");
+@@ -462,10 +458,9 @@ class OrganizationImportServiceTest {
+ 
+         OrganizationRepresentation orgA = organization("org-a-id", "org-a");
+         OrganizationRepresentation orgB = organization("org-b-id", "org-b");
+-        when(organizationRepository.search("test", "org-a")).thenReturn(Optional.of(orgA));
+-        when(organizationRepository.search("test", "org-b")).thenReturn(Optional.of(orgB));
+-        when(organizationRepository.getByAlias("test", "org-a")).thenReturn(orgA);
+-        when(organizationRepository.getByAlias("test", "org-b")).thenReturn(orgB);
++        when(organizationRepository.getAll("test")).thenReturn(List.of(orgA, orgB));
++        when(organizationRepository.getById("test", "org-a-id")).thenReturn(orgA);
++        when(organizationRepository.getById("test", "org-b-id")).thenReturn(orgB);
+         when(organizationRepository.getIdentityProviders(eq("test"), anyString()))
+                 .thenReturn(List.of(identityProvider("corp")));
+         when(organizationRepository.getMembers(eq("test"), anyString())).thenReturn(Collections.emptyList());
+@@ -505,12 +500,12 @@ class OrganizationImportServiceTest {
+         OrganizationRepresentation existing = new OrganizationRepresentation();
+         existing.setId("org-a-id");
+         existing.setAlias("org-a");
+-        when(organizationRepository.search(eq("test"), eq("org-a"))).thenReturn(Optional.of(existing));
++        when(organizationRepository.getAll("test")).thenReturn(List.of(existing));
+ 
+         OrganizationRepresentation resolved = new OrganizationRepresentation();
+         resolved.setId("org-a-id");
+         resolved.setAlias("org-a");
+-        when(organizationRepository.getByAlias(eq("test"), eq("org-a"))).thenReturn(resolved);
++        when(organizationRepository.getById("test", "org-a-id")).thenReturn(resolved);
+ 
+         when(organizationRepository.getIdentityProviders(eq("test"), eq("org-a-id"))).thenReturn(Collections.emptyList());
+         when(organizationRepository.getMembers(eq("test"), eq("org-a-id"))).thenReturn(Collections.emptyList());
+@@ -532,12 +527,11 @@ class OrganizationImportServiceTest {
+         ));
+ 
+         when(organizationRepository.getAll("test")).thenReturn(Collections.emptyList());
+-        when(organizationRepository.search(eq("test"), eq("org-a"))).thenReturn(Optional.empty());
+ 
+         OrganizationRepresentation created = new OrganizationRepresentation();
+         created.setAlias("org-a");
+         created.setId("org-a-id");
+-        when(organizationRepository.getByAlias(eq("test"), eq("org-a"))).thenReturn(created);
++        when(organizationRepository.getById("test", "org-a-id")).thenReturn(created);
+ 
+         when(organizationRepository.getIdentityProviders(eq("test"), eq("org-a-id"))).thenReturn(Collections.emptyList());
+ 
+@@ -568,12 +562,11 @@ class OrganizationImportServiceTest {
+         ));
+ 
+         when(organizationRepository.getAll("test")).thenReturn(Collections.emptyList());
+-        when(organizationRepository.search(eq("test"), eq("org-a"))).thenReturn(Optional.empty());
+ 
+         OrganizationRepresentation created = new OrganizationRepresentation();
+         created.setAlias("org-a");
+         created.setId("org-a-id");
+-        when(organizationRepository.getByAlias(eq("test"), eq("org-a"))).thenReturn(created);
++        when(organizationRepository.getById("test", "org-a-id")).thenReturn(created);
+ 
+         when(organizationRepository.getIdentityProviders(eq("test"), eq("org-a-id"))).thenReturn(Collections.emptyList());
+ 
+@@ -604,12 +597,11 @@ class OrganizationImportServiceTest {
+         realmImport.setOrganizationsRaw(List.of(imported));
+ 
+         when(organizationRepository.getAll("test")).thenReturn(Collections.emptyList());
+-        when(organizationRepository.search(eq("test"), eq("org-a"))).thenReturn(Optional.empty());
+ 
+         OrganizationRepresentation created = new OrganizationRepresentation();
+         created.setAlias("org-a");
+         created.setId("org-a-id");
+-        when(organizationRepository.getByAlias(eq("test"), eq("org-a"))).thenReturn(created);
++        when(organizationRepository.getById("test", "org-a-id")).thenReturn(created);
+ 
+         when(organizationRepository.getIdentityProviders(eq("test"), eq("org-a-id"))).thenReturn(Collections.emptyList());
+         when(organizationRepository.getMembers(eq("test"), eq("org-a-id"))).thenReturn(Collections.emptyList());
+@@ -662,8 +654,8 @@ class OrganizationImportServiceTest {
+         OrganizationRepresentation existing = new OrganizationRepresentation();
+         existing.setId("org-a-id");
+         existing.setAlias("org-a");
+-        when(organizationRepository.search(eq("test"), eq("org-a"))).thenReturn(Optional.of(existing));
+-        when(organizationRepository.getByAlias(eq("test"), eq("org-a"))).thenReturn(existing);
++        when(organizationRepository.getAll("test")).thenReturn(List.of(existing));
++        when(organizationRepository.getById("test", "org-a-id")).thenReturn(existing);
+         when(organizationRepository.getIdentityProviders(eq("test"), eq("org-a-id"))).thenReturn(Collections.emptyList());
+         ImportProcessingException refused = new ImportProcessingException("Cannot link identity provider: HTTP 400");
+         doThrow(refused).when(organizationRepository).addIdentityProvider("test", "org-a-id", "missing-idp");
+@@ -684,8 +676,7 @@ class OrganizationImportServiceTest {
+         )));
+ 
+         when(organizationRepository.getAll("test")).thenReturn(Collections.emptyList());
+-        when(organizationRepository.search("test", "org-a")).thenReturn(Optional.empty());
+-        when(organizationRepository.getByAlias("test", "org-a"))
++        when(organizationRepository.getById("test", "org-a-id"))
+                 .thenReturn(organization("org-a-id", "org-a", domain("a.example", false, null, false)));
+         when(organizationRepository.getIdentityProviders("test", "org-a-id")).thenReturn(Collections.emptyList());
+         when(organizationRepository.getMembers("test", "org-a-id")).thenReturn(Collections.emptyList());
+@@ -812,9 +803,96 @@ class OrganizationImportServiceTest {
+         order.verify(organizationRepository).removeIdentityProvider("test", "org-a-id", "corp");
+     }
+ 
++    @Test
++    void doImport_fullManaged_shouldDeleteOmittedOrganizationsAfterTheDeclaredOnes() {
++        when(managedProperties.getOrganization()).thenReturn(ImportManagedPropertiesValues.FULL);
++        OrganizationRepresentation omitted = organization("omitted-id", "omitted");
++        when(organizationRepository.getAll("test")).thenReturn(List.of(omitted));
++        when(organizationRepository.getById("test", "org-a-id")).thenReturn(organization("org-a-id", "org-a"));
++
++        service.doImport(realmWithOrganizations(Map.of("alias", "org-a")));
++
++        InOrder order = inOrder(organizationRepository);
++        order.verify(organizationRepository).create(eq("test"), any());
++        order.verify(organizationRepository).delete("test", omitted);
++    }
++
++    @Test
++    void doImport_fullManaged_shouldKeepOmittedOrganizationsWhenADeclaredOneFails() {
++        when(managedProperties.getOrganization()).thenReturn(ImportManagedPropertiesValues.FULL);
++        when(organizationRepository.getAll("test")).thenReturn(List.of(organization("omitted-id", "omitted")));
++        ImportProcessingException refused = new ImportProcessingException("Cannot create organization: HTTP 400");
++        when(organizationRepository.create(eq("test"), any())).thenThrow(refused);
++        RealmImport realmImport = realmWithOrganizations(Map.of("alias", "org-a"));
++
++        ImportProcessingException error = assertThrows(ImportProcessingException.class, () -> service.doImport(realmImport));
++
++        assertSame(refused, error);
++        verify(organizationRepository, never()).delete(anyString(), any());
++    }
++
++    @Test
++    void doImport_fullManaged_shouldDeleteAnOrganizationHoldingADeclaredDomainOrNameFirst() {
++        when(managedProperties.getOrganization()).thenReturn(ImportManagedPropertiesValues.FULL);
++        OrganizationRepresentation sameDomain = organization("domain-id", "same-domain", domain("A.example", true, null, false));
++        OrganizationRepresentation sameName = organization("name-id", "same-name");
++        sameName.setName("Org A");
++        OrganizationRepresentation unrelated = organization("unrelated-id", "unrelated", domain("b.example", true, null, false));
++        when(organizationRepository.getAll("test")).thenReturn(List.of(unrelated, sameDomain, sameName));
++        when(organizationRepository.getById("test", "org-a-id")).thenReturn(organization("org-a-id", "org-a"));
++
++        service.doImport(realmWithOrganizations(
++                Map.of("alias", "org-a", "name", "Org A", "domains", List.of(Map.of("name", "a.example")))));
++
++        InOrder order = inOrder(organizationRepository);
++        order.verify(organizationRepository).delete("test", sameDomain);
++        order.verify(organizationRepository).delete("test", sameName);
++        order.verify(organizationRepository).create(eq("test"), any());
++        order.verify(organizationRepository).delete("test", unrelated);
++    }
++
++    @Test
++    void doImport_dryRun_shouldPlanDeletionsBeforeCreations() {
++        when(managedProperties.getOrganization()).thenReturn(ImportManagedPropertiesValues.FULL);
++        when(importConfigProperties.isDryRun()).thenReturn(true);
++        OrganizationRepresentation omitted = organization("omitted-id", "omitted");
++        when(organizationRepository.getAll("test")).thenReturn(List.of(omitted));
++        when(organizationRepository.getById("test", "org-a-id")).thenReturn(organization("org-a-id", "org-a"));
++
++        service.doImport(realmWithOrganizations(Map.of("alias", "org-a")));
++
++        InOrder order = inOrder(organizationRepository);
++        order.verify(organizationRepository, times(1)).delete("test", omitted);
++        order.verify(organizationRepository).create(eq("test"), any());
++    }
++
++    @Test
++    void doImport_shouldReadTheOrganizationListOnce() {
++        OrganizationRepresentation orgA = organization("org-a-id", "org-a");
++        OrganizationRepresentation orgB = organization("org-b-id", "org-b");
++        when(organizationRepository.getAll("test")).thenReturn(List.of(orgA, orgB));
++        when(organizationRepository.getById("test", "org-a-id")).thenReturn(orgA);
++        when(organizationRepository.getById("test", "org-b-id")).thenReturn(orgB);
++
++        service.doImport(realmWithOrganizations(Map.of("alias", "org-a"), Map.of("alias", "org-b")));
++
++        verify(organizationRepository, times(1)).getAll("test");
++        verify(organizationRepository, never()).search(anyString(), anyString());
++        verify(organizationRepository, never()).getByAlias(anyString(), anyString());
++        verify(organizationRepository, never()).create(anyString(), any());
++    }
++
++    @SafeVarargs
++    private static RealmImport realmWithOrganizations(Map<String, Object>... organizations) {
++        RealmImport realmImport = new RealmImport();
++        realmImport.setRealm("test");
++        realmImport.setOrganizationsRaw(List.of(organizations));
++        return realmImport;
++    }
++
+     private void mockExistingOrganization(OrganizationRepresentation existing) {
+-        when(organizationRepository.search("test", existing.getAlias())).thenReturn(Optional.of(existing));
+-        when(organizationRepository.getByAlias("test", existing.getAlias())).thenReturn(existing);
++        when(organizationRepository.getAll("test")).thenReturn(List.of(existing));
++        when(organizationRepository.getById("test", existing.getId())).thenReturn(existing);
+         when(organizationRepository.getIdentityProviders("test", existing.getId())).thenReturn(Collections.emptyList());
+         when(organizationRepository.getMembers("test", existing.getId())).thenReturn(Collections.emptyList());
+     }
+diff --git a/src/test/resources/import-files/organizations/40.1_create_realm_for_organization_deletion.json b/src/test/resources/import-files/organizations/40.1_create_realm_for_organization_deletion.json
+new file mode 100644
+index 0000000..6ee64e4
+--- /dev/null
++++ b/src/test/resources/import-files/organizations/40.1_create_realm_for_organization_deletion.json
+@@ -0,0 +1,5 @@
++{
++  "realm": "org-deletion-test",
++  "enabled": true,
++  "organizationsEnabled": true
++}
+diff --git a/src/test/resources/import-files/organizations/40.2_declare_first_and_last_organization.json b/src/test/resources/import-files/organizations/40.2_declare_first_and_last_organization.json
+new file mode 100644
+index 0000000..d1fdd0c
+--- /dev/null
++++ b/src/test/resources/import-files/organizations/40.2_declare_first_and_last_organization.json
+@@ -0,0 +1,26 @@
++{
++  "realm": "org-deletion-test",
++  "enabled": true,
++  "organizationsEnabled": true,
++  "organizations": [
++    {
++      "alias": "org-000",
++      "name": "Org 000",
++      "domains": [
++        {
++          "name": "org-000.example"
++        }
++      ]
++    },
++    {
++      "alias": "org-099",
++      "name": "Org 099",
++      "domains": [
++        {
++          "name": "org-099.example"
++        }
++      ],
++      "description": "updated"
++    }
++  ]
++}
+diff --git a/src/test/resources/import-files/organizations/41.1_create_realm_for_failed_import.json b/src/test/resources/import-files/organizations/41.1_create_realm_for_failed_import.json
+new file mode 100644
+index 0000000..e683dbc
+--- /dev/null
++++ b/src/test/resources/import-files/organizations/41.1_create_realm_for_failed_import.json
+@@ -0,0 +1,5 @@
++{
++  "realm": "org-failed-import-test",
++  "enabled": true,
++  "organizationsEnabled": true
++}
+diff --git a/src/test/resources/import-files/organizations/41.2_try-to_import_organization_with_missing_member.json b/src/test/resources/import-files/organizations/41.2_try-to_import_organization_with_missing_member.json
+new file mode 100644
+index 0000000..781752c
+--- /dev/null
++++ b/src/test/resources/import-files/organizations/41.2_try-to_import_organization_with_missing_member.json
+@@ -0,0 +1,30 @@
++{
++  "realm": "org-failed-import-test",
++  "enabled": true,
++  "organizationsEnabled": true,
++  "organizations": [
++    {
++      "alias": "org-000",
++      "name": "Org 000",
++      "domains": [
++        {
++          "name": "org-000.example"
++        }
++      ]
++    },
++    {
++      "alias": "new-org",
++      "name": "New org",
++      "domains": [
++        {
++          "name": "new-org.example"
++        }
++      ],
++      "members": [
++        {
++          "username": "absent-user"
++        }
++      ]
++    }
++  ]
++}
+diff --git a/src/test/resources/import-files/organizations/42.1_create_realm_for_replaced_organization.json b/src/test/resources/import-files/organizations/42.1_create_realm_for_replaced_organization.json
+new file mode 100644
+index 0000000..dabc258
+--- /dev/null
++++ b/src/test/resources/import-files/organizations/42.1_create_realm_for_replaced_organization.json
+@@ -0,0 +1,5 @@
++{
++  "realm": "org-replacement-test",
++  "enabled": true,
++  "organizationsEnabled": true
++}
+diff --git a/src/test/resources/import-files/organizations/42.2_replace_organization_with_same_domain.json b/src/test/resources/import-files/organizations/42.2_replace_organization_with_same_domain.json
+new file mode 100644
+index 0000000..f606175
+--- /dev/null
++++ b/src/test/resources/import-files/organizations/42.2_replace_organization_with_same_domain.json
+@@ -0,0 +1,16 @@
++{
++  "realm": "org-replacement-test",
++  "enabled": true,
++  "organizationsEnabled": true,
++  "organizations": [
++    {
++      "alias": "replacement",
++      "name": "Replacement",
++      "domains": [
++        {
++          "name": "org-000.example"
++        }
++      ]
++    }
++  ]
++}
+diff --git a/src/test/resources/import-files/organizations/43.1_create_realm_for_organization_no_delete.json b/src/test/resources/import-files/organizations/43.1_create_realm_for_organization_no_delete.json
+new file mode 100644
+index 0000000..a5797da
+--- /dev/null
++++ b/src/test/resources/import-files/organizations/43.1_create_realm_for_organization_no_delete.json
+@@ -0,0 +1,5 @@
++{
++  "realm": "org-no-delete-test",
++  "enabled": true,
++  "organizationsEnabled": true
++}
+diff --git a/src/test/resources/import-files/organizations/43.2_declare_last_organization.json b/src/test/resources/import-files/organizations/43.2_declare_last_organization.json
+new file mode 100644
+index 0000000..87bc7d5
+--- /dev/null
++++ b/src/test/resources/import-files/organizations/43.2_declare_last_organization.json
+@@ -0,0 +1,17 @@
++{
++  "realm": "org-no-delete-test",
++  "enabled": true,
++  "organizationsEnabled": true,
++  "organizations": [
++    {
++      "alias": "org-011",
++      "name": "Org 011",
++      "domains": [
++        {
++          "name": "org-011.example"
++        }
++      ],
++      "description": "updated"
++    }
++  ]
++}
+-- 
+2.43.0
+
